@@ -81,7 +81,7 @@
   let hudPinned = true;
   let cachedCssW = 1;
   let cachedCssH = 1;
-  let currentVersion = "0.1.4";
+  let currentVersion = "0.1.5";
   let checkingUpdate = false;
   let installingUpdate = false;
 

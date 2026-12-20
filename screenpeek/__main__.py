@@ -9,6 +9,7 @@ import sys
 
 from . import __app_name__, __version__
 from .app import ScreenPeekApp
+from .logging_setup import setup_logging
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,13 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     args = build_parser().parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-    if args.debug_perf:
-        logging.getLogger("screenpeek.server").setLevel(logging.INFO)
-        logging.getLogger("screenpeek.viewer").setLevel(logging.INFO)
+    setup_logging(debug=args.debug, debug_perf=args.debug_perf)
 
     app = ScreenPeekApp(
         config_path=args.config,

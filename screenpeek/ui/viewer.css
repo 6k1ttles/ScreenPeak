@@ -265,7 +265,7 @@ html, body {
 /* ---------------- Bottom Hint Bar ---------------- */
 .hud-bottom {
   position: absolute;
-  right: 26px;
+  right: 36px;
   bottom: 8px;
   display: flex;
   align-items: center;
@@ -277,6 +277,11 @@ html, body {
 }
 
 .card:hover .hud-bottom { opacity: 1; }
+/* Никогда не перекрываем версию и футер, пока открыт стартовый/статусный экран */
+.overlay.visible ~ .hud-bottom {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
 
 .hint-chip {
   font-size: 10px;
@@ -638,7 +643,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 8px 24px 8px 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
   background: rgba(6, 10, 17, 0.65);
 }

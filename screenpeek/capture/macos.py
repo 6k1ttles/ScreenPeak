@@ -109,10 +109,63 @@ def _wait_for_event(done: threading.Event, timeout: float = 5.0) -> bool:
     return done.is_set()
 
 
-if _SCK_AVAILABLE:
+def _extract_frame_from_base_address(
+    base_address: Any,
+    width: int,
+    height: int,
+    bytes_per_row: int,
+) -> tuple[Any, str] | None:
+    """Copy BGRA pixels from a PyObjC CVPixelBuffer base address safely.
 
-    class _StreamOutputDelegate(NSObject):  # type: ignore[misc]
-        """Objective-C SCStreamOutput delegate keeping only the newest RGB frame."""
+    In PyObjC, ``CVPixelBufferGetBaseAddress`` returns an ``objc.varlist``,
+    NOT a raw ctypes pointer. Using ``.as_buffer(total_bytes)`` avoids
+    ``TypeError: cast() argument 1 must be a pointer type, not objc.varlist``.
+    """
+    if width <= 0 or height <= 0 or bytes_per_row <= 0 or base_address is None:
+        return None
+    total_bytes = bytes_per_row * height
+
+    raw_buf: Any
+    if hasattr(base_address, "as_buffer"):
+        raw_buf = base_address.as_buffer(total_bytes)
+    elif isinstance(base_address, (bytes, bytearray, memoryview)):
+        raw_buf = base_address
+    elif isinstance(base_address, int):
+        if base_address == 0:
+            return None
+        raw_buf = ctypes.string_at(base_address, total_bytes)
+    else:
+        buf_type = ctypes.c_uint8 * total_bytes
+        raw_buf = ctypes.cast(base_address, ctypes.POINTER(buf_type)).contents
+
+    if _np is not None:
+        arr = _np.frombuffer(raw_buf, dtype=_np.uint8, count=total_bytes)
+        rows = arr.reshape((height, bytes_per_row))
+        image = _np.ascontiguousarray(rows[:, : width * 4].reshape((height, width, 4)))
+        return image, "bgra"
+
+    if _PILImage is not None:
+        raw_bytes = bytes(raw_buf)
+        image = _PILImage.frombytes(
+            "RGB", (width, height), raw_bytes, "raw", "BGRX", bytes_per_row, 1
+        ).copy()
+        return image, "rgb"
+
+    return None
+
+
+if _SCK_AVAILABLE:
+    _sc_protocols: list[Any] = []
+    for _proto_name in ("SCStreamOutput", "SCStreamDelegate"):
+        try:
+            _proto = objc.protocolNamed(_proto_name)
+            if _proto is not None:
+                _sc_protocols.append(_proto)
+        except Exception:
+            pass
+
+    class _StreamOutputDelegate(NSObject, protocols=_sc_protocols):  # type: ignore[misc]
+        """Objective-C SCStreamOutput + SCStreamDelegate keeping only the newest BGRA frame."""
 
         def initWithOwner_(self, owner: Any) -> Any:
             self = objc.super(_StreamOutputDelegate, self).init()
@@ -123,7 +176,7 @@ if _SCK_AVAILABLE:
 
         def stream_didOutputSampleBuffer_ofType_(self, stream: Any, sample_buffer: Any, output_type: int) -> None:
             del stream
-            if output_type != SCStreamOutputTypeScreen:
+            if int(output_type) != int(SCStreamOutputTypeScreen):
                 return
             try:
                 self._owner._handle_sample_buffer(sample_buffer)
@@ -135,6 +188,21 @@ if _SCK_AVAILABLE:
             if error is not None:
                 logger.warning("ScreenCaptureKit stream stopped with error: %s", error)
                 self._owner._handle_stream_stopped(error)
+
+    try:
+        objc.registerMetaDataForSelector(
+            b"_StreamOutputDelegate",
+            b"stream:didOutputSampleBuffer:ofType:",
+            {
+                "arguments": {
+                    2: {"type": b"@"},
+                    3: {"type": b"@"},
+                    4: {"type": objc._C_NSInteger},
+                }
+            },
+        )
+    except Exception:
+        logger.debug("Could not register SCStreamOutput selector metadata", exc_info=True)
 
 
 class MacOSCapturer(ScreenCapturer):
@@ -160,6 +228,10 @@ class MacOSCapturer(ScreenCapturer):
         self._latest_seq = 0
         self._consumed_seq = 0
         self._stream_error: Exception | None = None
+        self._sample_callbacks = 0
+        self._frames_received = 0
+        self._skipped_status_counts: dict[int, int] = {}
+        self._last_diag_log = 0.0
 
         # Strong references are mandatory in PyObjC so GCD/SCK doesn't lose callbacks.
         self._stream: Any = None
@@ -220,6 +292,7 @@ class MacOSCapturer(ScreenCapturer):
 
         displays_out: list[tuple[Any, MonitorInfo]] = []
         raw_displays = list(content.displays() or [])
+        logger.info("SCShareableContent returned %d display(s)", len(raw_displays))
         for idx, disp in enumerate(raw_displays):
             disp_id = int(disp.displayID())
             width = int(disp.width())
@@ -228,6 +301,7 @@ class MacOSCapturer(ScreenCapturer):
             left = int(frame.origin.x) if frame is not None else 0
             top = int(frame.origin.y) if frame is not None else 0
             is_primary = (left == 0 and top == 0) or idx == 0
+            logger.info("  display[%d]: id=%d %dx%d origin=(%d,%d)", idx, disp_id, width, height, left, top)
             info = MonitorInfo(
                 index=idx,
                 name=f"Display {idx + 1} ({width}×{height})" + (" [Primary]" if is_primary else ""),
@@ -260,19 +334,37 @@ class MacOSCapturer(ScreenCapturer):
                 self._stream_error = ScreenCaptureError(f"SCStream stopped: {error}")
 
     def _handle_sample_buffer(self, sample_buffer: Any) -> None:
+        import time
+
+        self._sample_callbacks += 1
         # Ignore idle, blank, suspended, started, or stopped notifications.
         attachments = CoreMedia.CMSampleBufferGetSampleAttachmentsArray(sample_buffer, False)
+        status_val: int | None = None
         if attachments and len(attachments) > 0:
-            status = attachments[0].get(SCStreamFrameInfoStatus)
-            if status is not None and int(status) != _SC_FRAME_STATUS_COMPLETE:
-                return
+            raw_status = attachments[0].get(SCStreamFrameInfoStatus)
+            if raw_status is not None:
+                status_val = int(raw_status)
+                if status_val != _SC_FRAME_STATUS_COMPLETE:
+                    self._skipped_status_counts[status_val] = self._skipped_status_counts.get(status_val, 0) + 1
+                    now_m = time.monotonic()
+                    if self._frames_received == 0 and now_m - self._last_diag_log >= 2.0:
+                        self._last_diag_log = now_m
+                        logger.debug(
+                            "SCK awaiting first complete frame (callbacks=%d, skipped_status=%s)",
+                            self._sample_callbacks,
+                            self._skipped_status_counts,
+                        )
+                    return
 
         pixel_buffer = CoreMedia.CMSampleBufferGetImageBuffer(sample_buffer)
         if pixel_buffer is None:
+            if self._frames_received == 0:
+                logger.warning("SCK sample buffer had nil CVPixelBuffer (status=%s)", status_val)
             return
 
         lock_rc = CoreVideo.CVPixelBufferLockBaseAddress(pixel_buffer, _CV_PIXEL_BUFFER_LOCK_READ_ONLY)
         if lock_rc != 0:
+            logger.warning("CVPixelBufferLockBaseAddress failed with rc=%s", lock_rc)
             return
 
         try:
@@ -280,26 +372,32 @@ class MacOSCapturer(ScreenCapturer):
             height = int(CoreVideo.CVPixelBufferGetHeight(pixel_buffer))
             bytes_per_row = int(CoreVideo.CVPixelBufferGetBytesPerRow(pixel_buffer))
             base_address = CoreVideo.CVPixelBufferGetBaseAddress(pixel_buffer)
-            if width <= 0 or height <= 0 or not base_address:
+            extracted = _extract_frame_from_base_address(base_address, width, height, bytes_per_row)
+            if extracted is None:
+                if self._frames_received == 0:
+                    logger.warning(
+                        "SCK frame extraction returned None (w=%d h=%d bpr=%d base_type=%s)",
+                        width,
+                        height,
+                        bytes_per_row,
+                        type(base_address).__name__,
+                    )
                 return
-
-            total_bytes = bytes_per_row * height
-            if _np is not None:
-                # Copy immediately out of CVPixelBuffer while locked as contiguous BGRA (no RGB swap).
-                buf_type = ctypes.c_uint8 * total_bytes
-                raw_view = ctypes.cast(base_address, ctypes.POINTER(buf_type)).contents
-                arr = _np.frombuffer(raw_view, dtype=_np.uint8, count=total_bytes)
-                rows = arr.reshape((height, bytes_per_row))
-                image: Any = _np.ascontiguousarray(rows[:, : width * 4].reshape((height, width, 4)))
-                pixel_format = "bgra"
-            else:
-                raw_bytes = ctypes.string_at(base_address, total_bytes)
-                image = _PILImage.frombytes(
-                    "RGB", (width, height), raw_bytes, "raw", "BGRX", bytes_per_row, 1
-                ).copy()
-                pixel_format = "rgb"
+            image, pixel_format = extracted
         finally:
             CoreVideo.CVPixelBufferUnlockBaseAddress(pixel_buffer, _CV_PIXEL_BUFFER_LOCK_READ_ONLY)
+
+        self._frames_received += 1
+        if self._frames_received == 1:
+            logger.info(
+                "SCK first frame captured: %dx%d bpr=%d fmt=%s base_type=%s callbacks=%d",
+                width,
+                height,
+                bytes_per_row,
+                pixel_format,
+                type(base_address).__name__,
+                self._sample_callbacks,
+            )
 
         with self._frame_lock:
             self._latest_seq += 1
@@ -345,6 +443,10 @@ class MacOSCapturer(ScreenCapturer):
             return
 
         self._stop_stream_locked()
+        self._sample_callbacks = 0
+        self._frames_received = 0
+        self._skipped_status_counts = {}
+        self._last_diag_log = 0.0
         with self._frame_lock:
             self._latest_frame = None
             self._latest_seq = 0
@@ -415,6 +517,10 @@ class MacOSCapturer(ScreenCapturer):
     def close(self) -> None:
         with self._lock:
             self._stop_stream_locked()
+        self._sample_callbacks = 0
+        self._frames_received = 0
+        self._skipped_status_counts = {}
+        self._last_diag_log = 0.0
         with self._frame_lock:
             self._latest_frame = None
             self._stream_error = None

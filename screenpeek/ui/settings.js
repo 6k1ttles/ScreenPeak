@@ -35,7 +35,7 @@
   const btnDoUpdate = $("btn-do-update");
 
   let myFingerprint = "";
-  let currentVersion = "0.1.4";
+  let currentVersion = "0.1.5";
   let checkingUpdate = false;
   let installingUpdate = false;
 
@@ -251,6 +251,17 @@
   $("btn-close").addEventListener("click", () => {
     const a = api();
     if (a) a.close_settings();
+  });
+
+  $("btn-open-log").addEventListener("click", () => {
+    const a = api();
+    if (!a || typeof a.open_log_file !== "function") return;
+    a.open_log_file()
+      .then((res) => {
+        if (res && res.ok) showToast("Файл лога открыт", "ok");
+        else showToast((res && res.error) || "Не удалось открыть лог", "err");
+      })
+      .catch((err) => showToast(`Ошибка: ${err}`, "err"));
   });
 
   btnVersion.addEventListener("click", () => {

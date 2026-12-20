@@ -44,6 +44,7 @@ from .config import (
     load_config,
     save_config,
 )
+from .logging_setup import get_log_path, open_log_file, setup_logging
 from .crypto import SecurityContext
 from .discovery import PeerInfo
 from .protocol import (
@@ -828,6 +829,12 @@ class ViewerJsApi:
     def open_screen_recording_settings(self) -> dict[str, Any]:
         return self._manager.open_screen_recording_settings()
 
+    def get_log_path(self) -> dict[str, Any]:
+        return {"ok": True, "path": str(get_log_path())}
+
+    def open_log_file(self) -> dict[str, Any]:
+        return open_log_file()
+
     def quit_app(self) -> dict[str, Any]:
         self._manager.request_quit()
         return {"ok": True}
@@ -1188,6 +1195,7 @@ def _macos_viewer_worker(
     debug_perf: bool,
 ) -> None:
     """Entry point for the spawned pywebview process on macOS."""
+    setup_logging(debug=debug, debug_perf=debug_perf)
     set_macos_accessory_policy()
     cfg = load_config(config_path)
 
