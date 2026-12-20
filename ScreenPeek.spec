@@ -92,10 +92,10 @@ if IS_MAC:
         "Cocoa",               # PyPI: pyobjc-framework-Cocoa
         "ScreenCaptureKit",    # PyPI: pyobjc-framework-ScreenCaptureKit
         "CoreMedia",           # PyPI: pyobjc-framework-CoreMedia
-        "CoreVideo",           # PyPI: pyobjc-framework-CoreVideo
         "dispatch",            # PyPI: pyobjc-framework-libdispatch
         "libdispatch",         # PyPI: pyobjc-framework-libdispatch
-        "Quartz",              # PyPI: pyobjc-framework-Quartz
+        "Quartz",              # PyPI: pyobjc-framework-Quartz (includes CoreVideo + CoreGraphics)
+        "Quartz.CoreVideo",    # Bundled inside pyobjc-framework-Quartz
         "WebKit",              # PyPI: pyobjc-framework-WebKit
     ]
 

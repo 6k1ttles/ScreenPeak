@@ -29,9 +29,9 @@ _IMPORT_ERROR: Exception | None = None
 if sys.platform == "darwin":
     try:
         import CoreMedia  # type: ignore[import-not-found]
-        import CoreVideo  # type: ignore[import-not-found]
         import dispatch  # type: ignore[import-not-found]
         import objc  # type: ignore[import-not-found]
+        import Quartz  # type: ignore[import-not-found]
         from Foundation import NSDate, NSObject, NSRunLoop  # type: ignore[import-not-found]
         from ScreenCaptureKit import (  # type: ignore[import-not-found]
             SCContentFilter,
@@ -41,6 +41,9 @@ if sys.platform == "darwin":
             SCStreamFrameInfoStatus,
             SCStreamOutputTypeScreen,
         )
+
+        # In PyObjC, CoreVideo is bundled inside pyobjc-framework-Quartz (no standalone package).
+        CoreVideo = Quartz if hasattr(Quartz, "CVPixelBufferLockBaseAddress") else Quartz.CoreVideo
 
         _SCK_AVAILABLE = True
     except Exception as exc:  # pragma: no cover - non-macOS hosts
