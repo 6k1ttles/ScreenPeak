@@ -35,7 +35,7 @@
   const btnDoUpdate = $("btn-do-update");
 
   let myFingerprint = "";
-  let currentVersion = "0.1.0";
+  let currentVersion = "0.1.1";
   let checkingUpdate = false;
   let installingUpdate = false;
 
