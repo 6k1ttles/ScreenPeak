@@ -11,7 +11,8 @@ import threading
 from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -159,3 +160,32 @@ class SecurityContext:
     def create_cipher(self) -> FrameCipher:
         """Create a fresh FrameCipher with an independent random nonce prefix."""
         return FrameCipher(self.frame_key)
+
+
+def generate_ephemeral_keypair() -> tuple[X25519PrivateKey, str]:
+    """Generate an ephemeral X25519 keypair and return ``(private_key, public_b64)``."""
+    priv = X25519PrivateKey.generate()
+    pub_raw = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return priv, base64.urlsafe_b64encode(pub_raw).decode("ascii").rstrip("=")
+
+
+def derive_session_cipher(private_key: X25519PrivateKey, peer_public_b64: str) -> FrameCipher:
+    """Derive a per-session AES-256-GCM FrameCipher via X25519 ECDH + HKDF-SHA256."""
+    padded = peer_public_b64.strip() + "=" * ((4 - len(peer_public_b64.strip()) % 4) % 4)
+    try:
+        peer_raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        peer_pub = X25519PublicKey.from_public_bytes(peer_raw)
+        shared = private_key.exchange(peer_pub)
+    except Exception as exc:
+        raise CryptoError(f"Invalid ephemeral peer key: {exc}") from exc
+
+    session_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=KEY_SIZE,
+        salt=_HKDF_SALT,
+        info=b"screenpeek-v1-x25519-session",
+    ).derive(shared)
+    return FrameCipher(session_key)

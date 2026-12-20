@@ -19,6 +19,7 @@ from .config import (
     normalize_hotkey_for_pynput,
 )
 from .discovery import PeerInfo, ScreenPeekDiscovery
+from .peers import PeerStore
 from .server import ScreenPeekServer
 from .tray import TrayManager, set_macos_accessory_policy
 from .updater import check_latest_release_sync
@@ -114,6 +115,7 @@ class ScreenPeekApp:
     ) -> None:
         self._config_path = Path(config_path) if config_path else default_config_path()
         self._config: ScreenPeekConfig = load_config(self._config_path)
+        self._peer_store = PeerStore(self._config_path.parent / "devices.json")
         self._debug = debug
         self._debug_perf = debug_perf
         self._self_view = self_view
@@ -163,7 +165,14 @@ class ScreenPeekApp:
         if not self._config.enable_server:
             return self._config.port
 
-        self._server = ScreenPeekServer(self._config, debug_perf=self._debug_perf)
+        self._server = ScreenPeekServer(
+            self._config,
+            peer_store=self._peer_store,
+            on_host_state_changed=self._on_host_state_changed,
+            on_incoming_request=self._on_incoming_request,
+            require_auth=False,
+            debug_perf=self._debug_perf,
+        )
         self._server_ready.clear()
 
         def _server_runner() -> None:
@@ -199,9 +208,26 @@ class ScreenPeekApp:
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
         if self._server_thread is not None:
-            self._server_thread.join(timeout=4.0)
+            self._server_thread.join(timeout=1.5)
             self._server_thread = None
         self._server = None
+
+    def _on_host_state_changed(self, state: dict[str, Any]) -> None:
+        if self._viewer is not None:
+            self._viewer.set_host_state(state)
+
+    def _on_incoming_request(self, req: dict[str, Any]) -> None:
+        name = str(req.get("device_name") or req.get("ip") or "Устройство")
+        ip = str(req.get("ip") or "")
+        if self._tray is not None:
+            self._tray.notify_incoming_request(name, ip)
+        if self._viewer is not None:
+            self._viewer.show()
+
+    def _on_host_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._server is None:
+            return {"ok": False, "error": "Сервер не запущен"}
+        return self._server.handle_host_action(action, payload)
 
     def _on_peers_changed(self, peers: list[PeerInfo]) -> None:
         if self._tray is not None:
@@ -285,11 +311,24 @@ class ScreenPeekApp:
         self._update_timer = timer
         timer.start()
 
-    def request_shutdown(self) -> None:
+    def request_shutdown(self, *, force_exit: bool = False) -> None:
         if self._stopped:
             return
         self._stopped = True
         self._shutdown_event.set()
+        logger.info("Shutting down ScreenPeak (force_exit=%s)...", force_exit)
+
+        # Failsafe timer prevents macOS/Windows process lingering in Activity Monitor / Task Manager.
+        def _failsafe() -> None:
+            import os
+
+            logger.warning("Failsafe exit triggered (os._exit(0))")
+            os._exit(0)
+
+        guard = threading.Timer(1.2 if force_exit else 2.2, _failsafe)
+        guard.daemon = True
+        guard.start()
+
         if self._update_timer is not None:
             self._update_timer.cancel()
             self._update_timer = None
@@ -297,13 +336,17 @@ class ScreenPeekApp:
             self._hotkey.stop()
         if self._discovery is not None:
             self._discovery.stop()
-        if self._tray is not None:
-            self._tray.stop()
+        self._stop_server()
         if isinstance(self._viewer, MacOSViewerProxy):
             self._viewer.stop()
         elif isinstance(self._viewer, ViewerWindowManager):
             self._viewer.destroy_windows()
-        self._stop_server()
+        if self._tray is not None:
+            self._tray.stop()
+        if force_exit:
+            import os
+
+            os._exit(0)
 
     def run(self) -> int:
         """Start ScreenPeek according to CLI flags and current platform."""
@@ -353,7 +396,8 @@ class ScreenPeekApp:
                 config_path=self._config_path,
                 server_port=bound_port,
                 on_config_saved=self._on_config_saved,
-                on_quit=self.request_shutdown,
+                on_host_action=self._on_host_action,
+                on_quit=lambda: self.request_shutdown(force_exit=True),
                 start_visible=start_visible,
                 initial_target=self._initial_target,
                 debug=self._debug,
@@ -361,13 +405,15 @@ class ScreenPeekApp:
             )
             self._viewer = proxy
             proxy.start()
+            if self._server is not None:
+                proxy.set_host_state(self._server.get_host_state())
             if self._discovery is not None:
                 proxy.update_peers(self._discovery.list_peers())
             self._schedule_startup_update_check()
             try:
                 self._tray.run_blocking()
             finally:
-                self.request_shutdown()
+                self.request_shutdown(force_exit=False)
             return 0
 
         # Windows / Linux (or macOS with --no-tray): pywebview owns the main thread, pystray is threaded.
@@ -379,7 +425,8 @@ class ScreenPeekApp:
             config_path=self._config_path,
             server_port_getter=lambda: self._server.port if self._server else self._config.port,
             on_config_saved=self._on_config_saved,
-            on_quit=self.request_shutdown,
+            on_host_action=self._on_host_action,
+            on_quit=lambda: self.request_shutdown(force_exit=True),
             start_visible=start_visible,
             initial_target=self._initial_target,
             debug=self._debug,
@@ -388,6 +435,8 @@ class ScreenPeekApp:
         self._viewer = manager
 
         def _on_ready() -> None:
+            if self._server is not None:
+                manager.set_host_state(self._server.get_host_state())
             if self._discovery is not None:
                 manager.update_peers(self._discovery.list_peers())
             self._schedule_startup_update_check()
@@ -395,5 +444,5 @@ class ScreenPeekApp:
         try:
             manager.run_blocking(on_ready=_on_ready)
         finally:
-            self.request_shutdown()
+            self.request_shutdown(force_exit=False)
         return 0

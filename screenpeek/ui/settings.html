@@ -23,13 +23,7 @@
         <input id="device_name" type="text" maxlength="64" />
       </div>
       <div class="field">
-        <label for="shared_secret">Секретный ключ (должен совпадать на обоих ПК)</label>
-        <div class="input-row">
-          <input id="shared_secret" type="password" autocomplete="off" spellcheck="false" />
-          <button id="btn-toggle-secret" type="button" class="btn-sm">Показать</button>
-          <button id="btn-copy-secret" type="button" class="btn-sm">Копия</button>
-          <button id="btn-regen-secret" type="button" class="btn-sm">Новый</button>
-        </div>
+        <p class="hint">Обмениваться ключами вручную не нужно: устройства соединяются по запросу, а поток автоматически шифруется (X25519 + AES-256-GCM). Доверие и блокировки управляются во вкладке «Устройства».</p>
       </div>
       <div class="grid-2">
         <div class="field">
@@ -127,7 +121,7 @@
         <button id="btn-close" type="button" class="btn-sm">Закрыть</button>
         <button id="btn-save" type="button" class="btn-sm btn-accent">Сохранить</button>
         <button id="btn-version" type="button" class="version-btn" title="Проверить обновления">
-          <span id="version-label">v0.1.5</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
+          <span id="version-label">v0.1.6</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
         </button>
       </div>
     </footer>

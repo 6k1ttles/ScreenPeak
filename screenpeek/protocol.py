@@ -68,7 +68,9 @@ FLAG_STATIC = 0x04
 
 # Phase 1 supported control message types (JSON text WebSocket frames)
 CLIENT_CONTROL_TYPES = frozenset({"hello", "configure", "pause", "resume", "ping"})
-SERVER_CONTROL_TYPES = frozenset({"welcome", "monitors", "pong", "status", "error"})
+SERVER_CONTROL_TYPES = frozenset(
+    {"welcome", "awaiting_approval", "rejected", "monitors", "pong", "status", "error"}
+)
 # Reserved future control types (explicitly recognized as unsupported in Phase 1)
 RESERVED_INPUT_TYPES = frozenset({"input_mouse", "input_key", "clipboard"})
 

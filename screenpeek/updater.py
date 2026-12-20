@@ -507,11 +507,47 @@ def _open_path_macos(path: Path) -> None:
     subprocess.Popen(["open", str(path)], close_fds=True, env=_clean_env_for_relaunch())
 
 
+def _macos_updater_log_path() -> Path:
+    return Path.home() / "Library" / "Logs" / "ScreenPeak-updater.log"
+
+
+def _build_macos_update_script(wait_pids: list[int]) -> str:
+    """Build detached macOS shell script that waits for PIDs, replaces .app, resets TCC, relaunches."""
+    pid_list = " ".join(str(int(p)) for p in wait_pids if int(p) > 0)
+    return (
+        'old_app="$1"; new_app="$2"; mount="$3"; bundle_id="$4"; log_file="$5"; '
+        'mkdir -p "$(dirname "$log_file")" >/dev/null 2>&1 || true; '
+        'exec >>"$log_file" 2>&1; '
+        'echo "=== $(date "+%Y-%m-%d %H:%M:%S") ScreenPeak updater started ==="; '
+        f'for pid in {pid_list}; do '
+        '  i=0; '
+        '  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do '
+        '    sleep 0.2; i=$((i + 1)); '
+        '  done; '
+        '  echo "Wait finished for pid=$pid after $i ticks"; '
+        'done; '
+        'if rm -rf "$old_app" && ditto "$new_app" "$old_app"; then '
+        '  echo "Replaced bundle successfully: $old_app"; '
+        'else '
+        '  echo "ERROR: Failed to replace bundle $old_app from $new_app"; '
+        '  hdiutil detach "$mount" -quiet || true; '
+        '  exit 1; '
+        'fi; '
+        'hdiutil detach "$mount" -quiet || true; '
+        'tccutil reset ScreenCapture "$bundle_id" >/dev/null 2>&1 || true; '
+        'tccutil reset Accessibility "$bundle_id" >/dev/null 2>&1 || true; '
+        'open -n "$old_app"; '
+        'echo "Launched updated bundle: $old_app"'
+    )
+
+
 def _apply_macos_update(
     dmg_path: Path,
     *,
     executable_path: str | Path | None = None,
     bundle_id: str = __bundle_id__,
+    wait_pids: list[int] | None = None,
+    log_path: Path | None = None,
     on_quit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     size = dmg_path.stat().st_size
@@ -556,22 +592,28 @@ def _apply_macos_update(
                 raise UpdateError(f"No .app bundle found inside mounted DMG {mount_point}")
             new_app = candidates[0]
 
-        script = (
-            'sleep 1; '
-            'rm -rf "$1" && ditto "$2" "$1" && hdiutil detach "$3" -quiet; '
-            'tccutil reset ScreenCapture "$4" >/dev/null 2>&1 || true; '
-            'tccutil reset Accessibility "$4" >/dev/null 2>&1 || true; '
-            'open -n "$1"'
-        )
+        pids = list(wait_pids) if wait_pids is not None else [os.getpid()]
+        updater_log = log_path or _macos_updater_log_path()
+        script = _build_macos_update_script(pids)
         subprocess.Popen(
-            ["sh", "-c", script, "screenpeek-updater", str(old_app), str(new_app), str(mount_point), bundle_id],
+            [
+                "sh",
+                "-c",
+                script,
+                "screenpeek-updater",
+                str(old_app),
+                str(new_app),
+                str(mount_point),
+                bundle_id,
+                str(updater_log),
+            ],
             start_new_session=True,
             close_fds=True,
             env=_clean_env_for_relaunch(),
         )
-        logger.info("Scheduled macOS app swap %s -> %s (mount %s)", new_app, old_app, mount_point)
+        logger.info("Scheduled macOS app swap %s -> %s (mount %s, pids=%s, log=%s)", new_app, old_app, mount_point, pids, updater_log)
         _schedule_quit(on_quit)
-        return {"ok": True, "mode": "restart", "path": str(dmg_path)}
+        return {"ok": True, "mode": "restart", "path": str(dmg_path), "log": str(updater_log)}
     except Exception:
         logger.exception("Automatic macOS DMG install failed; falling back to opening DMG manually")
         if mount_point is not None:
@@ -596,6 +638,7 @@ async def download_and_apply_update(
     bundle_id: str = __bundle_id__,
     is_frozen: bool | None = None,
     platform_name: str | None = None,
+    wait_pids: list[int] | None = None,
     on_quit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Download the matching release asset and apply it (or open release page when unfrozen)."""
@@ -636,7 +679,7 @@ async def download_and_apply_update(
                 current_version=current_version,
                 platform_name=plat,
             )
-            return _apply_macos_update(downloaded, bundle_id=bundle_id, on_quit=on_quit)
+            return _apply_macos_update(downloaded, bundle_id=bundle_id, wait_pids=wait_pids, on_quit=on_quit)
 
         webbrowser.open(release.html_url)
         return {"ok": True, "mode": "browser", "url": release.html_url}
@@ -653,6 +696,7 @@ def download_and_apply_update_sync(
     bundle_id: str = __bundle_id__,
     is_frozen: bool | None = None,
     platform_name: str | None = None,
+    wait_pids: list[int] | None = None,
     on_quit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Synchronous convenience wrapper around :func:`download_and_apply_update`."""
@@ -664,6 +708,7 @@ def download_and_apply_update_sync(
             bundle_id=bundle_id,
             is_frozen=is_frozen,
             platform_name=platform_name,
+            wait_pids=wait_pids,
             on_quit=on_quit,
         )
     )

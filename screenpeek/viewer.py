@@ -21,6 +21,8 @@ import hmac
 import json
 import logging
 import multiprocessing
+import os
+import platform
 import queue as stdlib_queue
 import secrets
 import struct
@@ -45,7 +47,7 @@ from .config import (
     save_config,
 )
 from .logging_setup import get_log_path, open_log_file, setup_logging
-from .crypto import SecurityContext
+from .crypto import SecurityContext, derive_session_cipher, generate_ephemeral_keypair
 from .discovery import PeerInfo
 from .protocol import (
     MessageType,
@@ -184,6 +186,11 @@ class ViewerCore:
         self._security = SecurityContext(config.shared_secret)
         self._on_state_change = on_state_change
         self._peers: list[dict[str, Any]] = []
+        self._host_state: dict[str, Any] = {
+            "pending_requests": [],
+            "active_sessions": [],
+            "devices": [],
+        }
         self._state = ViewerRuntimeState(monitor_idx=config.selected_monitor)
         self._state_lock = threading.Lock()
 
@@ -324,6 +331,7 @@ class ViewerCore:
         # Immediately push initial snapshot.
         await self._send_json_safe(ws, {"type": "state", "state": self.get_state()})
         await self._send_json_safe(ws, {"type": "peers", "peers": self._peers})
+        await self._send_json_safe(ws, {"type": "host_state", "host_state": self._host_state})
 
         try:
             async for msg in ws:
@@ -402,6 +410,7 @@ class ViewerCore:
         data["enable_encryption"] = self._config.enable_encryption
         data["version"] = __version__
         data["peers"] = list(self._peers)
+        data["host_state"] = dict(self._host_state)
         return data
 
     def set_peers(self, peers: list[PeerInfo] | list[dict[str, Any]]) -> None:
@@ -410,6 +419,10 @@ class ViewerCore:
             normalized.append(p.to_dict() if hasattr(p, "to_dict") else dict(p))
         self._peers = normalized
         self._broadcast_ui_json({"type": "peers", "peers": normalized})
+
+    def set_host_state(self, host_state: dict[str, Any]) -> None:
+        self._host_state = dict(host_state or {})
+        self._broadcast_ui_json({"type": "host_state", "host_state": self._host_state})
 
     def update_config(self, config: ScreenPeekConfig) -> None:
         secret_changed = config.shared_secret != self._config.shared_secret
@@ -530,168 +543,183 @@ class ViewerCore:
     async def _stream_loop(self, host: str, port: int, *, is_self_view: bool) -> None:
         url = f"ws://{host}:{port}/stream"
         headers = self._security.authenticator.authorization_header()
-        cipher = self._security.create_cipher()
+        reconnect_attempt = 0
 
-        frame_times: deque[float] = deque(maxlen=120)
-        byte_samples: deque[tuple[float, int]] = deque(maxlen=180)
-        last_ui_push = 0.0
-        perf_win_start = time.perf_counter()
-        perf_rx_count = 0
-        perf_dec_ms_sum = 0.0
-        perf_dec_ms_max = 0.0
-        perf_bridge_ms_sum = 0.0
-        ping_task: asyncio.Task[None] | None = None
+        while self._want_connected:
+            client_priv, client_pub = generate_ephemeral_keypair()
+            cipher_box: dict[str, Any] = {"cipher": None}
+            frame_times: deque[float] = deque(maxlen=120)
+            byte_samples: deque[tuple[float, int]] = deque(maxlen=180)
+            last_ui_push = 0.0
+            ping_task: asyncio.Task[None] | None = None
+            rejected = False
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=10, sock_connect=5)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.ws_connect(url, headers=headers, heartbeat=15.0, max_msg_size=16 * 1024 * 1024) as ws:
-                    self._remote_ws = ws
-                    await self._send_remote_control(
-                        "hello",
-                        {
-                            "monitor_idx": self._state.monitor_idx,
-                            "target_fps": self._config.target_fps,
-                            "jpeg_quality": self._config.jpeg_quality,
-                            "scale": self._config.scale,
-                        },
-                    )
-                    ping_task = asyncio.create_task(self._ping_loop(ws))
+            try:
+                timeout = aiohttp.ClientTimeout(total=15, sock_connect=5)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.ws_connect(
+                        url,
+                        headers=headers,
+                        heartbeat=15.0,
+                        max_msg_size=16 * 1024 * 1024,
+                    ) as ws:
+                        self._remote_ws = ws
+                        reconnect_attempt = 0
+                        await self._send_remote_control(
+                            "hello",
+                            {
+                                "device_id": self._config.device_id,
+                                "device_name": self._config.device_name,
+                                "platform": platform.system().lower(),
+                                "client_pub": client_pub,
+                                "monitor_idx": self._state.monitor_idx,
+                                "target_fps": self._config.target_fps,
+                                "jpeg_quality": self._config.jpeg_quality,
+                                "scale": self._config.scale,
+                            },
+                        )
 
-                    async for msg in ws:
-                        if msg.type == WSMsgType.TEXT:
-                            self._handle_server_control(msg.data)
-                            continue
-
-                        if msg.type == WSMsgType.BINARY:
-                            raw = msg.data
-                            dec_start = time.perf_counter()
-                            try:
-                                frame = decode_binary_frame(raw, cipher=cipher)
-                            except ProtocolError as exc:
-                                with self._state_lock:
-                                    self._state.status = "error"
-                                    self._state.error_message = f"Ошибка расшифровки/протокола: {exc}"
-                                self._emit_state()
-                                continue
-                            dec_ms = (time.perf_counter() - dec_start) * 1000.0
-
-                            hdr = frame.header
-                            now_mono = time.monotonic()
-
-                            if hdr.msg_type == MessageType.VIDEO_KEEPALIVE:
-                                with self._state_lock:
-                                    self._state.is_static = True
-                                    self._state.width = hdr.width or self._state.width
-                                    self._state.height = hdr.height or self._state.height
-                                if now_mono - last_ui_push >= 0.15:
-                                    self._emit_state()
-                                    last_ui_push = now_mono
-                                continue
-
-                            if hdr.msg_type == MessageType.VIDEO_FRAME and frame.payload:
-                                frame_times.append(now_mono)
-                                byte_samples.append((now_mono, len(raw)))
-                                cutoff = now_mono - 1.0
-                                while frame_times and frame_times[0] < cutoff:
-                                    frame_times.popleft()
-                                while byte_samples and byte_samples[0][0] < cutoff:
-                                    byte_samples.popleft()
-                                total_bytes = sum(b for _, b in byte_samples)
-
-                                br_start = time.perf_counter()
-                                local_hdr = LOCAL_FRAME_HEADER.pack(
-                                    hdr.width & 0xFFFF,
-                                    hdr.height & 0xFFFF,
-                                    hdr.monitor_idx & 0xFF,
-                                    hdr.flags & 0xFF,
-                                    max(0, min(65535, int(round(hdr.encode_ms * 10.0)))),
-                                    hdr.seq & 0xFFFFFFFF,
+                        async for msg in ws:
+                            if msg.type == WSMsgType.TEXT:
+                                mtype = self._handle_server_control(
+                                    msg.data, client_priv=client_priv, cipher_box=cipher_box
                                 )
-                                self._broadcast_local_frame(local_hdr + frame.payload, is_keepalive=False)
-                                br_ms = (time.perf_counter() - br_start) * 1000.0
+                                if mtype == "welcome" and ping_task is None:
+                                    ping_task = asyncio.create_task(self._ping_loop(ws))
+                                elif mtype == "rejected":
+                                    rejected = True
+                                    self._want_connected = False
+                                    break
+                                continue
 
-                                with self._state_lock:
-                                    self._state.status = "paused" if self._state.paused else "connected"
-                                    self._state.width = hdr.width
-                                    self._state.height = hdr.height
-                                    self._state.monitor_idx = hdr.monitor_idx
-                                    self._state.encode_ms = hdr.encode_ms
-                                    self._state.encrypted = hdr.encrypted
-                                    self._state.is_static = False
-                                    self._state.fps = float(len(frame_times))
-                                    self._state.bitrate_mbps = (total_bytes * 8.0) / 1_000_000.0
-                                    self._state.error_message = ""
-                                    self._state.is_self_view = is_self_view
-                                    cur_ping = self._state.ping_ms
-                                    cur_mbps = self._state.bitrate_mbps
+                            if msg.type == WSMsgType.BINARY:
+                                raw = msg.data
+                                dec_start = time.perf_counter()
+                                try:
+                                    frame = decode_binary_frame(raw, cipher=cipher_box["cipher"])
+                                except ProtocolError as exc:
+                                    with self._state_lock:
+                                        self._state.status = "error"
+                                        self._state.error_message = f"Ошибка расшифровки/протокола: {exc}"
+                                    self._emit_state()
+                                    continue
+                                dec_ms = (time.perf_counter() - dec_start) * 1000.0
 
-                                if self._debug_perf:
-                                    perf_rx_count += 1
-                                    perf_dec_ms_sum += dec_ms
-                                    if dec_ms > perf_dec_ms_max:
-                                        perf_dec_ms_max = dec_ms
-                                    perf_bridge_ms_sum += br_ms
-                                    now_perf = time.perf_counter()
-                                    if now_perf - perf_win_start >= 1.0:
-                                        win = now_perf - perf_win_start
-                                        logger.info(
-                                            "[PERF rx ] fps=%.1f | decrypt=%.2f(max %.2f)ms bridge=%.2fms "
-                                            "ping=%.1fms enc=%.2fms | %.2f Mbps res=%dx%d",
-                                            perf_rx_count / win,
-                                            perf_dec_ms_sum / max(1, perf_rx_count),
-                                            perf_dec_ms_max,
-                                            perf_bridge_ms_sum / max(1, perf_rx_count),
+                                hdr = frame.header
+                                now_mono = time.monotonic()
+
+                                if hdr.msg_type == MessageType.VIDEO_KEEPALIVE:
+                                    with self._state_lock:
+                                        self._state.is_static = True
+                                        self._state.width = hdr.width or self._state.width
+                                        self._state.height = hdr.height or self._state.height
+                                    if now_mono - last_ui_push >= 0.15:
+                                        self._emit_state()
+                                        last_ui_push = now_mono
+                                    continue
+
+                                if hdr.msg_type == MessageType.VIDEO_FRAME and frame.payload:
+                                    frame_times.append(now_mono)
+                                    byte_samples.append((now_mono, len(raw)))
+                                    cutoff = now_mono - 1.0
+                                    while frame_times and frame_times[0] < cutoff:
+                                        frame_times.popleft()
+                                    while byte_samples and byte_samples[0][0] < cutoff:
+                                        byte_samples.popleft()
+                                    total_bytes = sum(b for _, b in byte_samples)
+
+                                    br_start = time.perf_counter()
+                                    local_hdr = LOCAL_FRAME_HEADER.pack(
+                                        hdr.width & 0xFFFF,
+                                        hdr.height & 0xFFFF,
+                                        hdr.monitor_idx & 0xFF,
+                                        hdr.flags & 0xFF,
+                                        max(0, min(65535, int(round(hdr.encode_ms * 10.0)))),
+                                        hdr.seq & 0xFFFFFFFF,
+                                    )
+                                    self._broadcast_local_frame(local_hdr + frame.payload, is_keepalive=False)
+                                    br_ms = (time.perf_counter() - br_start) * 1000.0
+
+                                    with self._state_lock:
+                                        self._state.status = "paused" if self._state.paused else "connected"
+                                        self._state.width = hdr.width
+                                        self._state.height = hdr.height
+                                        self._state.monitor_idx = hdr.monitor_idx
+                                        self._state.encode_ms = hdr.encode_ms
+                                        self._state.encrypted = hdr.encrypted
+                                        self._state.is_static = False
+                                        self._state.fps = float(len(frame_times))
+                                        self._state.bitrate_mbps = (total_bytes * 8.0) / 1_000_000.0
+                                        self._state.error_message = ""
+                                        self._state.is_self_view = is_self_view
+                                        cur_ping = self._state.ping_ms
+                                        cur_mbps = self._state.bitrate_mbps
+
+                                    if self._debug_perf:
+                                        logger.debug(
+                                            "[PERF rx] fps=%.1f decrypt=%.2fms bridge=%.2fms ping=%.1fms enc=%.2fms %.2fMbps",
+                                            len(frame_times),
+                                            dec_ms,
+                                            br_ms,
                                             cur_ping,
                                             hdr.encode_ms,
                                             cur_mbps,
-                                            hdr.width,
-                                            hdr.height,
                                         )
-                                        perf_win_start = now_perf
-                                        perf_rx_count = 0
-                                        perf_dec_ms_sum = 0.0
-                                        perf_dec_ms_max = 0.0
-                                        perf_bridge_ms_sum = 0.0
 
-                                if now_mono - last_ui_push >= 0.15:
-                                    self._emit_state()
-                                    last_ui_push = now_mono
-                        elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-                            break
+                                    if now_mono - last_ui_push >= 0.15:
+                                        self._emit_state()
+                                        last_ui_push = now_mono
+                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                                break
 
-        except asyncio.CancelledError:
-            raise
-        except aiohttp.WSServerHandshakeError as exc:
-            err = (
-                "Ошибка авторизации — проверьте общий секретный ключ на обоих устройствах."
-                if exc.status == 401
-                else f"Ошибка подключения (HTTP {exc.status})"
-            )
-            with self._state_lock:
-                self._state.status = "error"
-                self._state.error_message = err
-            self._emit_state()
-        except Exception as exc:
-            if self._want_connected:
+            except asyncio.CancelledError:
+                raise
+            except aiohttp.WSServerHandshakeError as exc:
+                err = (
+                    "Ошибка авторизации — проверьте общий секретный ключ на обоих устройствах."
+                    if exc.status == 401
+                    else f"Ошибка подключения (HTTP {exc.status})"
+                )
                 with self._state_lock:
                     self._state.status = "error"
-                    self._state.error_message = f"Не удалось подключиться: {exc}"
+                    self._state.error_message = err
                 self._emit_state()
-        finally:
-            if ping_task is not None:
-                ping_task.cancel()
-                try:
-                    await ping_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            if self._remote_ws is not None:
-                self._remote_ws = None
-            if self._want_connected and self._state.status != "error":
-                with self._state_lock:
-                    self._state.status = "disconnected"
+                self._want_connected = False
+                break
+            except Exception as exc:
+                if self._want_connected:
+                    with self._state_lock:
+                        self._state.status = "connecting"
+                        self._state.error_message = f"Переподключение… ({exc})"
+                    self._emit_state()
+            finally:
+                if ping_task is not None:
+                    ping_task.cancel()
+                    try:
+                        await ping_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                if self._remote_ws is not None:
+                    self._remote_ws = None
+
+            if rejected or not self._want_connected:
+                break
+
+            # Auto-reconnect seamlessly on drops (if trusted on host, resumes without prompt!).
+            reconnect_attempt += 1
+            delay = min(4.0, 1.0 + reconnect_attempt * 0.5)
+            with self._state_lock:
+                if self._state.status != "error":
+                    self._state.status = "connecting"
                     self._state.fps = 0.0
-                self._emit_state()
+            self._emit_state()
+            await asyncio.sleep(delay)
+
+        if not rejected and not self._want_connected and self._state.status != "error":
+            with self._state_lock:
+                self._state.status = "disconnected"
+                self._state.fps = 0.0
+            self._emit_state()
 
     async def _ping_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         try:
@@ -710,13 +738,43 @@ class ViewerCore:
         except Exception:
             pass
 
-    def _handle_server_control(self, raw_text: str) -> None:
+    def _handle_server_control(
+        self,
+        raw_text: str,
+        *,
+        client_priv: Any = None,
+        cipher_box: dict[str, Any] | None = None,
+    ) -> str:
         try:
             msg = decode_control_message(raw_text)
         except ProtocolError:
-            return
-        mtype = msg["type"]
-        if mtype == "welcome":
+            return ""
+        mtype = str(msg["type"])
+        if mtype == "awaiting_approval":
+            with self._state_lock:
+                self._state.status = "awaiting_approval"
+                self._state.peer_name = str(msg.get("device_name") or self._state.peer_name)
+                self._state.error_message = ""
+            self._emit_state()
+        elif mtype == "rejected":
+            with self._state_lock:
+                self._state.status = "error"
+                self._state.error_message = str(msg.get("message") or "Подключение отклонено.")
+                self._state.fps = 0.0
+            self._emit_state()
+        elif mtype == "welcome":
+            if cipher_box is not None and client_priv is not None and msg.get("server_pub"):
+                try:
+                    cipher_box["cipher"] = derive_session_cipher(client_priv, str(msg["server_pub"]))
+                except Exception as exc:
+                    with self._state_lock:
+                        self._state.status = "error"
+                        self._state.error_message = f"Ошибка шифрования сессии: {exc}"
+                    self._emit_state()
+                    return mtype
+            elif cipher_box is not None and msg.get("encrypted"):
+                cipher_box["cipher"] = self._security.create_cipher()
+
             with self._state_lock:
                 self._state.status = "connected"
                 self._state.peer_name = str(msg.get("device_name") or self._state.peer_name)
@@ -725,6 +783,7 @@ class ViewerCore:
                 self._state.capture_backend = str(msg.get("capture_backend") or "")
                 self._state.encoder_backend = str(msg.get("encoder_backend") or "")
                 self._state.monitors = list(msg.get("monitors") or [])
+                self._state.error_message = ""
                 if msg.get("error"):
                     self._state.error_message = str(msg["error"])
             self._emit_state()
@@ -749,8 +808,9 @@ class ViewerCore:
             self._emit_state()
         elif mtype == "error":
             with self._state_lock:
-                self._state.error_message = str(msg.get("message") or msg.get("code") or "Server error")
+                self._state.error_message = str(msg.get("message") or msg.get("code") or "Ошибка сервера")
             self._emit_state()
+        return mtype
 
 
 class ViewerJsApi:
@@ -848,6 +908,44 @@ class ViewerJsApi:
     def install_update(self) -> dict[str, Any]:
         return self._manager.install_update()
 
+    def get_host_state(self) -> dict[str, Any]:
+        return self._manager.get_host_state()
+
+    def approve_request(self, request_id: str, trust_minutes: float = 0) -> dict[str, Any]:
+        return self._manager.dispatch_host_action(
+            "approve_request", {"request_id": request_id, "trust_minutes": float(trust_minutes or 0)}
+        )
+
+    def decline_request(self, request_id: str) -> dict[str, Any]:
+        return self._manager.dispatch_host_action("decline_request", {"request_id": request_id})
+
+    def block_request(self, request_id: str, block_minutes: float = 60) -> dict[str, Any]:
+        return self._manager.dispatch_host_action(
+            "block_request", {"request_id": request_id, "block_minutes": float(block_minutes or 60)}
+        )
+
+    def disconnect_client(self, client_id: int) -> dict[str, Any]:
+        return self._manager.dispatch_host_action("disconnect_client", {"client_id": int(client_id)})
+
+    def disconnect_all_clients(self) -> dict[str, Any]:
+        return self._manager.dispatch_host_action("disconnect_all", {})
+
+    def block_device(self, device_id: str, minutes: float = 60) -> dict[str, Any]:
+        return self._manager.dispatch_host_action(
+            "block_device", {"device_id": device_id, "minutes": float(minutes or 60)}
+        )
+
+    def unblock_device(self, device_id: str) -> dict[str, Any]:
+        return self._manager.dispatch_host_action("unblock_device", {"device_id": device_id})
+
+    def clear_trust(self, device_id: str) -> dict[str, Any]:
+        return self._manager.dispatch_host_action("clear_trust", {"device_id": device_id})
+
+    def set_trust(self, device_id: str, minutes: float = 60) -> dict[str, Any]:
+        return self._manager.dispatch_host_action(
+            "set_trust", {"device_id": device_id, "minutes": float(minutes or 60)}
+        )
+
 
 class ViewerWindowManager:
     """Owns the pywebview viewer window, compact settings window, and ViewerCore."""
@@ -859,9 +957,11 @@ class ViewerWindowManager:
         config_path: Path | None = None,
         server_port_getter: Callable[[], int] | None = None,
         on_config_saved: Callable[[ScreenPeekConfig], None] | None = None,
+        on_host_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         on_quit: Callable[[], None] | None = None,
         start_visible: bool = False,
         initial_target: tuple[str, int, bool] | None = None,
+        parent_pid: int | None = None,
         debug: bool = False,
         debug_perf: bool = False,
     ) -> None:
@@ -869,9 +969,11 @@ class ViewerWindowManager:
         self._config_path = config_path
         self._server_port_getter = server_port_getter or (lambda: config.port)
         self._on_config_saved = on_config_saved
+        self._on_host_action = on_host_action
         self._on_quit = on_quit
         self._start_visible = start_visible
         self._initial_target = initial_target
+        self._parent_pid = parent_pid
         self._debug = debug
         self._debug_perf = debug_perf
 
@@ -963,6 +1065,17 @@ class ViewerWindowManager:
         self.set_update_result(result)
         return result.to_dict()
 
+    def get_host_state(self) -> dict[str, Any]:
+        return dict(self.core._host_state)
+
+    def set_host_state(self, host_state: dict[str, Any]) -> None:
+        self.core.set_host_state(host_state)
+
+    def dispatch_host_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._on_host_action is None:
+            return {"ok": False, "error": "Обработчик хоста недоступен"}
+        return self._on_host_action(action, payload)
+
     def install_update(self) -> dict[str, Any]:
         with self._update_lock:
             release = self._latest_release
@@ -974,9 +1087,13 @@ class ViewerWindowManager:
             if not check.update_available or check.release is None:
                 return {"ok": False, "error": f"У вас актуальная версия v{__version__}"}
             release = check.release
+        wait_pids = [os.getpid()]
+        if self._parent_pid and self._parent_pid != os.getpid():
+            wait_pids.append(int(self._parent_pid))
         return download_and_apply_update_sync(
             release,
             current_version=__version__,
+            wait_pids=wait_pids,
             on_quit=self.request_quit,
         )
 
@@ -1109,10 +1226,20 @@ class ViewerWindowManager:
 
     def request_quit(self) -> None:
         self._quitting = True
+        self._perm_watcher.stop_polling()
         self.core.disconnect()
         if self._on_quit is not None:
             self._on_quit()
-        self.destroy_windows()
+        # Run destroy asynchronously with a short failsafe so JS API returns cleanly
+        # and WKWebView/AppKit never deadlocks on exit.
+        def _finish() -> None:
+            self.destroy_windows()
+            if self._parent_pid is not None:
+                os._exit(0)
+
+        t = threading.Timer(0.15, _finish)
+        t.daemon = True
+        t.start()
 
     def destroy_windows(self) -> None:
         self._quitting = True
@@ -1191,6 +1318,7 @@ def _macos_viewer_worker(
     server_port: int,
     start_visible: bool,
     initial_target: tuple[str, int, bool] | None,
+    parent_pid: int,
     debug: bool,
     debug_perf: bool,
 ) -> None:
@@ -1202,6 +1330,10 @@ def _macos_viewer_worker(
     def _on_cfg_saved(new_cfg: ScreenPeekConfig) -> None:
         evt_queue.put(("config_saved", new_cfg.to_dict()))
 
+    def _on_host_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        evt_queue.put(("host_action", (action, payload)))
+        return {"ok": True}
+
     def _on_quit() -> None:
         evt_queue.put(("quit", None))
 
@@ -1210,9 +1342,11 @@ def _macos_viewer_worker(
         config_path=Path(config_path) if config_path else None,
         server_port_getter=lambda: server_port,
         on_config_saved=_on_cfg_saved,
+        on_host_action=_on_host_action,
         on_quit=_on_quit,
         start_visible=start_visible,
         initial_target=initial_target,
+        parent_pid=parent_pid,
         debug=debug,
         debug_perf=debug_perf,
     )
@@ -1246,13 +1380,17 @@ def _macos_viewer_worker(
                 server_port = int(payload)
             elif cmd == "peers":
                 manager.update_peers(payload)
+            elif cmd == "host_state":
+                manager.set_host_state(payload)
             elif cmd == "config":
                 manager.update_config(ScreenPeekConfig.from_dict(payload))
             elif cmd == "update_state":
                 manager.set_update_result(payload)
             elif cmd == "quit":
+                manager._quitting = True
+                threading.Timer(0.5, lambda: os._exit(0)).start()
                 manager.destroy_windows()
-                break
+                os._exit(0)
 
     poll_thread = threading.Thread(target=_poll_commands, daemon=True)
     poll_thread.start()
@@ -1260,7 +1398,7 @@ def _macos_viewer_worker(
         manager.run_blocking()
     finally:
         stop_poll.set()
-        poll_thread.join(timeout=1.0)
+        poll_thread.join(timeout=0.5)
 
 
 class MacOSViewerProxy:
@@ -1273,6 +1411,7 @@ class MacOSViewerProxy:
         config_path: Path | None,
         server_port: int,
         on_config_saved: Callable[[ScreenPeekConfig], None] | None = None,
+        on_host_action: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         on_quit: Callable[[], None] | None = None,
         start_visible: bool = False,
         initial_target: tuple[str, int, bool] | None = None,
@@ -1285,6 +1424,7 @@ class MacOSViewerProxy:
         self._config_path = str(config_path) if config_path else None
         self._server_port = server_port
         self._on_config_saved = on_config_saved
+        self._on_host_action = on_host_action
         self._on_quit = on_quit
         self._start_visible = start_visible
         self._initial_target = initial_target
@@ -1304,6 +1444,7 @@ class MacOSViewerProxy:
                 self._server_port,
                 self._start_visible,
                 self._initial_target,
+                os.getpid(),
                 self._debug,
                 self._debug_perf,
             ),
@@ -1324,6 +1465,12 @@ class MacOSViewerProxy:
                 break
             if evt == "config_saved" and self._on_config_saved is not None:
                 self._on_config_saved(ScreenPeekConfig.from_dict(payload))
+            elif evt == "host_action" and self._on_host_action is not None:
+                action, data = payload
+                try:
+                    self._on_host_action(action, data)
+                except Exception:
+                    logger.exception("host_action failed: %s", action)
             elif evt == "quit" and self._on_quit is not None:
                 self._on_quit()
                 break
@@ -1369,11 +1516,23 @@ class MacOSViewerProxy:
         payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
         self._send("update_state", payload)
 
+    def set_host_state(self, host_state: dict[str, Any]) -> None:
+        self._send("host_state", dict(host_state))
+
     def stop(self) -> None:
         self._evt_stop.set()
         self._send("quit")
         if self._proc is not None:
-            self._proc.join(timeout=2.5)
+            self._proc.join(timeout=1.2)
             if self._proc.is_alive():
-                self._proc.terminate()
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+                self._proc.join(timeout=0.5)
+            if self._proc.is_alive():
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
             self._proc = None

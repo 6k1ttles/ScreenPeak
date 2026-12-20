@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 __app_name__ = "ScreenPeak"
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 __protocol_version__ = 1
 __service_type__ = "_screenpeek._tcp.local."
 __github_owner__ = "6k1ttles"

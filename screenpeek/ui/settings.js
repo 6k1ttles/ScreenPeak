@@ -5,7 +5,6 @@
 
   const fpBadge = $("fp-badge");
   const deviceName = $("device_name");
-  const sharedSecret = $("shared_secret");
   const port = $("port");
   const enableEncryption = $("enable_encryption");
   const enableDiscovery = $("enable_discovery");
@@ -35,7 +34,7 @@
   const btnDoUpdate = $("btn-do-update");
 
   let myFingerprint = "";
-  let currentVersion = "0.1.5";
+  let currentVersion = "0.1.6";
   let checkingUpdate = false;
   let installingUpdate = false;
 
@@ -94,9 +93,8 @@
 
   function populateConfig(cfg) {
     myFingerprint = cfg.fingerprint || "";
-    fpBadge.textContent = `КЛЮЧ ${myFingerprint || "--------"}`;
+    fpBadge.textContent = cfg.device_id ? `ID ${cfg.device_id}` : `КЛЮЧ ${myFingerprint || "--------"}`;
     deviceName.value = cfg.device_name || "";
-    sharedSecret.value = cfg.shared_secret || "";
     port.value = cfg.port || 47821;
     enableEncryption.checked = Boolean(cfg.enable_encryption);
     enableDiscovery.checked = Boolean(cfg.enable_discovery);
@@ -132,14 +130,7 @@
       title.textContent = p.device_name || p.host;
       const meta = document.createElement("div");
       meta.className = "peer-meta";
-      meta.appendChild(document.createTextNode(`${p.host}:${p.port} · ${p.platform || "lan"} `));
-      if (p.fingerprint) {
-        const match = myFingerprint && p.fingerprint === myFingerprint;
-        const keySpan = document.createElement("span");
-        keySpan.className = match ? "match-ok" : "match-warn";
-        keySpan.textContent = match ? "ключ ✓" : "ключ !";
-        meta.appendChild(keySpan);
-      }
+      meta.textContent = `${p.host}:${p.port} · ${p.platform || "lan"}`;
       info.appendChild(title);
       info.appendChild(meta);
 
@@ -170,36 +161,6 @@
   viewerOpacity.addEventListener("input", syncLabels);
   cornerRadius.addEventListener("input", syncLabels);
 
-  $("btn-toggle-secret").addEventListener("click", (e) => {
-    const show = sharedSecret.type === "password";
-    sharedSecret.type = show ? "text" : "password";
-    e.currentTarget.textContent = show ? "Скрыть" : "Показать";
-  });
-
-  $("btn-copy-secret").addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(sharedSecret.value);
-      showToast("Ключ скопирован", "ok");
-    } catch (_) {
-      sharedSecret.select();
-      document.execCommand("copy");
-      showToast("Ключ скопирован", "ok");
-    }
-  });
-
-  $("btn-regen-secret").addEventListener("click", () => {
-    const a = api();
-    if (!a) return;
-    a.regenerate_secret().then((res) => {
-      if (res && res.shared_secret) {
-        sharedSecret.value = res.shared_secret;
-        sharedSecret.type = "text";
-        $("btn-toggle-secret").textContent = "Скрыть";
-        showToast("Новый ключ создан — нажмите «Сохранить»", "ok");
-      }
-    });
-  });
-
   $("btn-self").addEventListener("click", () => {
     const a = api();
     if (a) a.connect_self();
@@ -224,7 +185,6 @@
     if (!a) return;
     const patch = {
       device_name: deviceName.value.trim(),
-      shared_secret: sharedSecret.value.trim(),
       port: parseInt(port.value, 10) || 47821,
       enable_encryption: enableEncryption.checked,
       enable_discovery: enableDiscovery.checked,

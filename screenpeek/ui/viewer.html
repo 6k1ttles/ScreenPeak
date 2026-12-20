@@ -9,93 +9,124 @@
 <body>
   <div id="shell" class="shell">
     <div id="card" class="card">
-      <!-- Видеообласть (можно перетаскивать за фон) -->
+      <!-- Видеообласть (перетаскивается за фон) -->
       <div class="stage pywebview-drag-region" id="stage">
         <canvas id="screen" class="screen-canvas"></canvas>
 
-        <!-- Стартовый / пустой / статусный экран -->
+        <!-- Плавающие входящие запросы поверх видео (если пользователь смотрит чужой экран) -->
+        <div id="floating-requests" class="floating-requests no-drag hidden"></div>
+
+        <!-- Плавающая плашка активного подключения к этому ПК поверх видео -->
+        <div id="floating-host-bar" class="floating-host-bar no-drag hidden"></div>
+
+        <!-- Основной экран / вкладки «Экран» и «Устройства» -->
         <div id="overlay" class="overlay visible">
+          <div class="overlay-topbar no-drag">
+            <div class="brand-mini">
+              <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+                <rect x="2" y="2" width="28" height="28" rx="8" fill="#111827" stroke="#38bdf8" stroke-width="2" />
+                <path d="M7 16c2.6-4.2 5.6-6 9-6s6.4 1.8 9 6c-2.6 4.2-5.6 6-9 6s-6.4-1.8-9-6z" fill="none" stroke="#f8fafc" stroke-width="2" />
+                <circle cx="16" cy="16" r="3.6" fill="#38bdf8" />
+                <circle cx="16" cy="16" r="1.6" fill="#0f172a" />
+              </svg>
+              <span class="brand-mini-name">ScreenPeak</span>
+            </div>
+
+            <nav class="tabs" role="tablist">
+              <button id="tab-screen" type="button" class="tab-btn is-active" role="tab" aria-selected="true">Экран</button>
+              <button id="tab-devices" type="button" class="tab-btn" role="tab" aria-selected="false">
+                Устройства <span id="tab-devices-count" class="tab-count hidden">0</span>
+              </button>
+            </nav>
+          </div>
+
           <div class="overlay-content no-drag">
-            <div class="overlay-header">
-              <div class="brand-row">
-                <div class="brand-mark" aria-hidden="true">
-                  <svg viewBox="0 0 32 32" width="28" height="28">
-                    <rect x="2" y="2" width="28" height="28" rx="8" fill="#111827" stroke="#38bdf8" stroke-width="2" />
-                    <path d="M7 16c2.6-4.2 5.6-6 9-6s6.4 1.8 9 6c-2.6 4.2-5.6 6-9 6s-6.4-1.8-9-6z" fill="none" stroke="#f8fafc" stroke-width="2" />
-                    <circle cx="16" cy="16" r="3.6" fill="#38bdf8" />
-                    <circle cx="16" cy="16" r="1.6" fill="#0f172a" />
-                  </svg>
+            <!-- ========== Вкладка «Экран» ========== -->
+            <div id="pane-screen" class="tab-pane">
+              <div class="screen-heading">
+                <div id="overlay-title" class="overlay-title">ScreenPeak</div>
+                <div id="overlay-message" class="overlay-subtitle">Выберите устройство в сети или введите IP вручную</div>
+              </div>
+
+              <!-- Входящие запросы на подключение -->
+              <div id="request-list" class="request-list hidden"></div>
+
+              <!-- Активные подключения к этому компьютеру -->
+              <div id="active-sessions" class="active-sessions hidden"></div>
+
+              <!-- Компактный янтарный баннер разрешения Screen Recording (macOS) -->
+              <div id="perm-banner" class="banner banner-warn hidden">
+                <div class="banner-body">
+                  <div class="banner-text">Нужна запись экрана — если вы обновили приложение, старая запись сбросится и новая добавится сама.</div>
+                  <div id="perm-dev-note" class="banner-note hidden">Запуск из терминала / venv: выдайте разрешение для Terminal, IDE или Python.</div>
                 </div>
-                <div class="brand-text">
-                  <div id="overlay-title" class="overlay-title">ScreenPeak</div>
-                  <div id="overlay-message" class="overlay-subtitle">Выберите устройство в сети или введите IP вручную</div>
+                <div class="banner-actions">
+                  <button id="btn-perm-reset" type="button" class="btn btn-warn">Сбросить и открыть</button>
+                  <button id="btn-perm-open" type="button" class="btn-link">Просто открыть настройки</button>
                 </div>
               </div>
-            </div>
 
-            <!-- Компактный янтарный баннер разрешения Screen Recording (macOS) -->
-            <div id="perm-banner" class="banner banner-warn hidden">
-              <div class="banner-body">
-                <div class="banner-text">Нужна запись экрана — если вы обновили приложение, старая запись сбросится и новая добавится сама.</div>
-                <div id="perm-dev-note" class="banner-note hidden">Запуск из терминала / venv: выдайте разрешение для Terminal, IDE или Python.</div>
+              <!-- Компактный синий баннер обновления -->
+              <div id="update-banner" class="banner banner-info hidden">
+                <div class="banner-body">
+                  <div id="update-title" class="banner-title">Доступно обновление</div>
+                  <div id="update-asset" class="banner-note"></div>
+                </div>
+                <button id="btn-do-update" type="button" class="btn btn-primary btn-compact">Обновить</button>
               </div>
-              <div class="banner-actions">
-                <button id="btn-perm-reset" type="button" class="btn btn-warn">Сбросить и открыть</button>
-                <button id="btn-perm-open" type="button" class="btn-link">Просто открыть настройки</button>
+
+              <!-- Компактный красный баннер ошибки -->
+              <div id="error-banner" class="banner banner-err hidden">
+                <div id="error-text" class="banner-text"></div>
+              </div>
+
+              <!-- Найденные устройства в локальной сети -->
+              <div id="peer-section" class="peer-section hidden">
+                <div class="section-label">Устройства в сети</div>
+                <div id="peer-list" class="peer-list"></div>
+              </div>
+
+              <!-- Ввод IP + «Подключить» -->
+              <form id="quick-connect-form" class="connect-group">
+                <input id="manual-target" type="text" placeholder="192.168.1.42:47821" autocomplete="off" spellcheck="false" />
+                <button type="submit" class="btn btn-primary">Подключить</button>
+              </form>
+
+              <!-- Вторичные действия -->
+              <div class="overlay-actions">
+                <button id="btn-self-view" type="button" class="btn btn-ghost">Этот экран</button>
+                <button id="btn-overlay-settings" type="button" class="btn btn-ghost">Настройки</button>
               </div>
             </div>
 
-            <!-- Компактный синий баннер обновления -->
-            <div id="update-banner" class="banner banner-info hidden">
-              <div class="banner-body">
-                <div id="update-title" class="banner-title">Доступно обновление</div>
-                <div id="update-asset" class="banner-note"></div>
+            <!-- ========== Вкладка «Устройства» ========== -->
+            <div id="pane-devices" class="tab-pane hidden">
+              <div class="devices-head">
+                <div class="overlay-title" style="font-size:13.5px;">История устройств</div>
+                <div class="overlay-subtitle">Доверие, блокировки и счётчик общих сессий</div>
               </div>
-              <button id="btn-do-update" type="button" class="btn btn-primary btn-compact">Обновить</button>
-            </div>
-
-            <!-- Компактный красный баннер ошибки -->
-            <div id="error-banner" class="banner banner-err hidden">
-              <div id="error-text" class="banner-text"></div>
-            </div>
-
-            <!-- Найденные устройства в локальной сети -->
-            <div id="peer-section" class="peer-section hidden">
-              <div class="section-label">Устройства в сети</div>
-              <div id="peer-list" class="peer-list"></div>
-            </div>
-
-            <!-- Ввод IP + кнопка «Подключить» -->
-            <form id="quick-connect-form" class="connect-group">
-              <input id="manual-target" type="text" placeholder="192.168.1.42:47821" autocomplete="off" spellcheck="false" />
-              <button type="submit" class="btn btn-primary">Подключить</button>
-            </form>
-
-            <!-- Компактный ряд вторичных действий -->
-            <div class="overlay-actions">
-              <button id="btn-self-view" type="button" class="btn btn-ghost">Этот экран</button>
-              <button id="btn-overlay-settings" type="button" class="btn btn-ghost">Настройки</button>
+              <div id="devices-list" class="devices-list"></div>
             </div>
           </div>
 
           <!-- Закреплённый компактный футер -->
           <div class="overlay-footer no-drag">
-            <span id="footer-status" class="footer-status">Локальная сеть · AES-256-GCM</span>
+            <span id="footer-status" class="footer-status">Локальная сеть · X25519 + AES-256-GCM</span>
             <div class="footer-right">
               <span id="viewer-toast" class="viewer-toast"></span>
               <button id="btn-version" type="button" class="version-pill" title="Проверить обновления">
-                <span id="version-label">v0.1.5</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
+                <span id="version-label">v0.1.6</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
               </button>
             </div>
           </div>
         </div>
 
-        <!-- Минималистичный верхний HUD (появляется при наведении) -->
+        <!-- Минималистичный верхний HUD (появляется при наведении на видео) -->
         <header id="hud-top" class="hud-top pywebview-drag-region">
           <div class="hud-group hud-left">
             <span id="status-dot" class="status-dot dot-idle" title="Отключено"></span>
             <span id="peer-name" class="peer-name">ScreenPeak</span>
-            <span id="enc-badge" class="badge badge-enc hidden" title="Шифрование AES-256-GCM">AES</span>
+            <span id="enc-badge" class="badge badge-enc hidden" title="Шифрование X25519 + AES-256-GCM">AES</span>
             <span id="static-badge" class="badge badge-static hidden" title="Экран не менялся — кадр не пережимается">СТАТИКА</span>
           </div>
 
@@ -143,7 +174,7 @@
         </header>
 
         <!-- Компактная плашка статистики в углу (всегда видна при закреплении) -->
-        <div id="stats-pill" class="stats-pill no-drag hidden" title="Статистика потока (нажмите на булавку, чтобы закрепить или скрыть)">
+        <div id="stats-pill" class="stats-pill no-drag hidden" title="Статистика потока">
           <span id="pill-fps">-- fps</span>
           <span class="pill-sep">|</span>
           <span id="pill-ping">-- ms</span>

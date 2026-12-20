@@ -303,7 +303,12 @@ class ScreenPeekDiscovery:
         self._started = False
 
     def stop(self) -> None:
-        """Unregister service and stop mDNS browsing."""
-        with self._lock:
-            self._cleanup_locked()
-            self._peers_by_service.clear()
+        """Unregister service and stop mDNS browsing with short timeout."""
+        def _do_stop() -> None:
+            with self._lock:
+                self._cleanup_locked()
+                self._peers_by_service.clear()
+
+        t = threading.Thread(target=_do_stop, name="screenpeek-mdns-stop", daemon=True)
+        t.start()
+        t.join(timeout=1.0)

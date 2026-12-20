@@ -11,6 +11,18 @@
   const overlayTitle = document.getElementById("overlay-title");
   const overlayMessage = document.getElementById("overlay-message");
 
+  const tabScreen = document.getElementById("tab-screen");
+  const tabDevices = document.getElementById("tab-devices");
+  const tabDevicesCount = document.getElementById("tab-devices-count");
+  const paneScreen = document.getElementById("pane-screen");
+  const paneDevices = document.getElementById("pane-devices");
+
+  const requestListEl = document.getElementById("request-list");
+  const floatingRequestsEl = document.getElementById("floating-requests");
+  const activeSessionsEl = document.getElementById("active-sessions");
+  const floatingHostBarEl = document.getElementById("floating-host-bar");
+  const devicesListEl = document.getElementById("devices-list");
+
   const permBanner = document.getElementById("perm-banner");
   const permDevNote = document.getElementById("perm-dev-note");
   const btnPermReset = document.getElementById("btn-perm-reset");
@@ -66,6 +78,7 @@
   const STATUS_TITLES = {
     disconnected: "Отключено",
     connecting: "Подключение",
+    awaiting_approval: "Ожидание подтверждения",
     connected: "Подключено",
     paused: "Пауза",
     error: "Ошибка",
@@ -73,6 +86,8 @@
 
   let currentState = null;
   let peers = [];
+  let hostState = { pending_requests: [], active_sessions: [], devices: [] };
+  let activeTab = "screen";
   let hasFrame = false;
   let lastFrameWidth = 0;
   let lastFrameHeight = 0;
@@ -81,11 +96,10 @@
   let hudPinned = true;
   let cachedCssW = 1;
   let cachedCssH = 1;
-  let currentVersion = "0.1.5";
+  let currentVersion = "0.1.6";
   let checkingUpdate = false;
   let installingUpdate = false;
 
-  // Клиентский backpressure (drop-oldest), пока createImageBitmap декодирует кадр.
   let decoding = false;
   let pendingBlob = null;
 
@@ -102,6 +116,29 @@
       }, 3200);
     }
   }
+
+  function formatDuration(connectedAtSec) {
+    const secs = Math.max(0, Math.floor(Date.now() / 1000 - Number(connectedAtSec || 0)));
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  function switchTab(tab) {
+    activeTab = tab;
+    const isScreen = tab === "screen";
+    tabScreen.classList.toggle("is-active", isScreen);
+    tabScreen.setAttribute("aria-selected", String(isScreen));
+    tabDevices.classList.toggle("is-active", !isScreen);
+    tabDevices.setAttribute("aria-selected", String(!isScreen));
+    paneScreen.classList.toggle("hidden", !isScreen);
+    paneDevices.classList.toggle("hidden", isScreen);
+  }
+
+  tabScreen.addEventListener("click", () => switchTab("screen"));
+  tabDevices.addEventListener("click", () => switchTab("devices"));
 
   function updateCachedCanvasSize() {
     const rect = canvas.getBoundingClientRect();
@@ -136,7 +173,6 @@
 
     ctx.fillStyle = "#05080f";
     ctx.fillRect(0, 0, cw, ch);
-
     if (bw <= 0 || bh <= 0) return;
 
     const scale = Math.min(cw / bw, ch / bh);
@@ -178,6 +214,310 @@
       });
   }
 
+  // ---------------- Incoming Requests & Active Host Sessions ----------------
+  function buildRequestCard(req) {
+    const cardEl = document.createElement("div");
+    cardEl.className = "req-card";
+
+    const head = document.createElement("div");
+    head.className = "req-head";
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "req-title";
+    title.textContent = `Запрос на просмотр: ${req.device_name || req.ip}`;
+    const meta = document.createElement("div");
+    meta.className = "req-meta";
+    meta.textContent = `IP: ${req.ip || "—"}`;
+    info.appendChild(title);
+    info.appendChild(meta);
+
+    const sessionsBadge = document.createElement("span");
+    sessionsBadge.className = "req-sessions";
+    sessionsBadge.textContent = `Общих сессий: ${req.session_count || 0}`;
+    head.appendChild(info);
+    head.appendChild(sessionsBadge);
+
+    const trustRow = document.createElement("div");
+    trustRow.className = "req-trust-row";
+    const trustLabel = document.createElement("span");
+    trustLabel.textContent = "Доверять:";
+    const trustSelect = document.createElement("select");
+    trustSelect.className = "req-select";
+    for (const [val, label] of [
+      ["0", "только сейчас"],
+      ["15", "15 минут"],
+      ["60", "1 час"],
+      ["240", "4 часа"],
+      ["1440", "24 часа"],
+      ["custom", "вручную (мин)"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      trustSelect.appendChild(opt);
+    }
+    const trustCustom = document.createElement("input");
+    trustCustom.type = "number";
+    trustCustom.min = "1";
+    trustCustom.max = "43200";
+    trustCustom.value = "60";
+    trustCustom.className = "mini-num hidden";
+    trustCustom.title = "Минут доверия";
+    trustSelect.addEventListener("change", () => {
+      trustCustom.classList.toggle("hidden", trustSelect.value !== "custom");
+    });
+    trustRow.appendChild(trustLabel);
+    trustRow.appendChild(trustSelect);
+    trustRow.appendChild(trustCustom);
+
+    const actions = document.createElement("div");
+    actions.className = "req-actions";
+
+    const leftBtns = document.createElement("div");
+    leftBtns.className = "req-btns-left";
+    const btnApprove = document.createElement("button");
+    btnApprove.type = "button";
+    btnApprove.className = "btn btn-ok btn-compact";
+    btnApprove.textContent = "Принять";
+    btnApprove.addEventListener("click", () => {
+      const mins = trustSelect.value === "custom"
+        ? Math.max(0, parseFloat(trustCustom.value) || 0)
+        : parseFloat(trustSelect.value) || 0;
+      const a = api();
+      if (a) a.approve_request(req.request_id, mins);
+    });
+
+    const btnDecline = document.createElement("button");
+    btnDecline.type = "button";
+    btnDecline.className = "btn btn-ghost btn-compact";
+    btnDecline.textContent = "Отклонить";
+    btnDecline.addEventListener("click", () => {
+      const a = api();
+      if (a) a.decline_request(req.request_id);
+    });
+    leftBtns.appendChild(btnApprove);
+    leftBtns.appendChild(btnDecline);
+
+    const blockGroup = document.createElement("div");
+    blockGroup.className = "req-block-group";
+    const blockMins = document.createElement("input");
+    blockMins.type = "number";
+    blockMins.min = "1";
+    blockMins.max = "43200";
+    blockMins.value = "60";
+    blockMins.className = "mini-num";
+    blockMins.title = "Блокировать на (минут)";
+    const btnBlock = document.createElement("button");
+    btnBlock.type = "button";
+    btnBlock.className = "btn btn-danger btn-compact";
+    btnBlock.textContent = "Заблокировать на…";
+    btnBlock.addEventListener("click", () => {
+      const mins = Math.max(1, parseFloat(blockMins.value) || 60);
+      const a = api();
+      if (a) a.block_request(req.request_id, mins);
+    });
+    blockGroup.appendChild(blockMins);
+    blockGroup.appendChild(btnBlock);
+
+    actions.appendChild(leftBtns);
+    actions.appendChild(blockGroup);
+
+    cardEl.appendChild(head);
+    cardEl.appendChild(trustRow);
+    cardEl.appendChild(actions);
+    return cardEl;
+  }
+
+  function buildActiveCard(session) {
+    const row = document.createElement("div");
+    row.className = "active-card";
+
+    const info = document.createElement("div");
+    info.className = "active-card-info";
+    const dot = document.createElement("span");
+    dot.className = "active-dot";
+    const textWrap = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "active-title";
+    title.textContent = `Подключён: ${session.device_name || "Клиент"} (${session.ip || "—"})`;
+    const meta = document.createElement("div");
+    meta.className = "active-meta";
+    meta.dataset.connectedAt = String(session.connected_at || 0);
+    meta.textContent = `Сессия: ${formatDuration(session.connected_at)}${session.paused ? " · пауза" : ""}`;
+    textWrap.appendChild(title);
+    textWrap.appendChild(meta);
+    info.appendChild(dot);
+    info.appendChild(textWrap);
+
+    const btnDisconnect = document.createElement("button");
+    btnDisconnect.type = "button";
+    btnDisconnect.className = "btn btn-danger btn-compact";
+    btnDisconnect.textContent = "Отключить";
+    btnDisconnect.addEventListener("click", () => {
+      const a = api();
+      if (a) a.disconnect_client(session.client_id);
+    });
+
+    row.appendChild(info);
+    row.appendChild(btnDisconnect);
+    return row;
+  }
+
+  function renderHostState() {
+    const pending = Array.isArray(hostState.pending_requests) ? hostState.pending_requests : [];
+    const active = Array.isArray(hostState.active_sessions) ? hostState.active_sessions : [];
+    const devices = Array.isArray(hostState.devices) ? hostState.devices : [];
+
+    // Tab count badge
+    tabDevicesCount.textContent = String(devices.length);
+    tabDevicesCount.classList.toggle("hidden", devices.length === 0);
+
+    // Incoming requests (inside screen tab AND floating above video if overlay hidden)
+    requestListEl.innerHTML = "";
+    floatingRequestsEl.innerHTML = "";
+    requestListEl.classList.toggle("hidden", pending.length === 0);
+    const overlayShown = overlay.classList.contains("visible");
+    floatingRequestsEl.classList.toggle("hidden", pending.length === 0 || overlayShown);
+    for (const req of pending) {
+      if (overlayShown) {
+        requestListEl.appendChild(buildRequestCard(req));
+      } else {
+        floatingRequestsEl.appendChild(buildRequestCard(req));
+      }
+    }
+
+    // Active sessions connected to THIS host
+    activeSessionsEl.innerHTML = "";
+    floatingHostBarEl.innerHTML = "";
+    activeSessionsEl.classList.toggle("hidden", active.length === 0);
+    floatingHostBarEl.classList.toggle("hidden", active.length === 0 || overlayShown);
+    const targetActive = overlayShown ? activeSessionsEl : floatingHostBarEl;
+    if (active.length > 1) {
+      const hdr = document.createElement("div");
+      hdr.className = "device-controls";
+      const lbl = document.createElement("span");
+      lbl.className = "section-label";
+      lbl.textContent = `Активных подключений: ${active.length}`;
+      const btnAll = document.createElement("button");
+      btnAll.type = "button";
+      btnAll.className = "btn btn-danger btn-compact";
+      btnAll.textContent = "Отключить всех";
+      btnAll.addEventListener("click", () => {
+        const a = api();
+        if (a) a.disconnect_all_clients();
+      });
+      hdr.appendChild(lbl);
+      hdr.appendChild(btnAll);
+      targetActive.appendChild(hdr);
+    }
+    for (const sess of active) {
+      targetActive.appendChild(buildActiveCard(sess));
+    }
+
+    // Devices history tab
+    devicesListEl.innerHTML = "";
+    if (devices.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "devices-empty";
+      empty.textContent = "Пока нет истории подключений. После первого запроса устройства появятся здесь.";
+      devicesListEl.appendChild(empty);
+      return;
+    }
+
+    for (const dev of devices) {
+      const dCard = document.createElement("div");
+      dCard.className = "device-card";
+
+      const top = document.createElement("div");
+      top.className = "device-top";
+      const left = document.createElement("div");
+      const name = document.createElement("div");
+      name.className = "device-name";
+      name.textContent = dev.device_name || dev.device_id;
+      const meta = document.createElement("div");
+      meta.className = "device-meta";
+      meta.textContent = `${dev.last_ip || "—"} · Общих сессий: ${dev.session_count || 0}`;
+      left.appendChild(name);
+      left.appendChild(meta);
+
+      const badge = document.createElement("span");
+      badge.className = "status-badge";
+      if (dev.status === "blocked") badge.classList.add("st-blocked");
+      else if (dev.status === "trusted") badge.classList.add("st-trusted");
+      else badge.classList.add("st-normal");
+      badge.textContent = dev.status_label || "Обычный";
+      top.appendChild(left);
+      top.appendChild(badge);
+
+      const controls = document.createElement("div");
+      controls.className = "device-controls";
+
+      if (dev.status === "blocked") {
+        const btnUnblock = document.createElement("button");
+        btnUnblock.type = "button";
+        btnUnblock.className = "btn btn-ok btn-compact";
+        btnUnblock.textContent = "Разблокировать";
+        btnUnblock.addEventListener("click", () => {
+          const a = api();
+          if (a) a.unblock_device(dev.device_id);
+        });
+        controls.appendChild(btnUnblock);
+      } else {
+        const blockRow = document.createElement("div");
+        blockRow.className = "device-block-row";
+        const minsInput = document.createElement("input");
+        minsInput.type = "number";
+        minsInput.min = "1";
+        minsInput.max = "43200";
+        minsInput.value = "60";
+        minsInput.className = "mini-num";
+        minsInput.title = "Время блокировки (мин)";
+        const unit = document.createElement("span");
+        unit.textContent = "мин";
+        const btnBlock = document.createElement("button");
+        btnBlock.type = "button";
+        btnBlock.className = "btn btn-danger btn-compact";
+        btnBlock.textContent = "Заблокировать";
+        btnBlock.addEventListener("click", () => {
+          const mins = Math.max(1, parseFloat(minsInput.value) || 60);
+          const a = api();
+          if (a) a.block_device(dev.device_id, mins);
+        });
+        blockRow.appendChild(minsInput);
+        blockRow.appendChild(unit);
+        blockRow.appendChild(btnBlock);
+        controls.appendChild(blockRow);
+      }
+
+      if (dev.status === "trusted") {
+        const btnUntrust = document.createElement("button");
+        btnUntrust.type = "button";
+        btnUntrust.className = "btn btn-ghost btn-compact";
+        btnUntrust.textContent = "Сбросить доверие";
+        btnUntrust.addEventListener("click", () => {
+          const a = api();
+          if (a) a.clear_trust(dev.device_id);
+        });
+        controls.appendChild(btnUntrust);
+      }
+
+      dCard.appendChild(top);
+      dCard.appendChild(controls);
+      devicesListEl.appendChild(dCard);
+    }
+  }
+
+  // Живой таймер длительности активных сессий
+  setInterval(() => {
+    document.querySelectorAll(".active-meta[data-connected-at]").forEach((el) => {
+      const ts = parseFloat(el.dataset.connectedAt || "0");
+      if (ts > 0) {
+        const paused = el.textContent.includes("пауза");
+        el.textContent = `Сессия: ${formatDuration(ts)}${paused ? " · пауза" : ""}`;
+      }
+    });
+  }, 1000);
+
   function applyPermissionState(perm) {
     if (!perm) return;
     const needsPerm = Boolean(perm.is_macos && !perm.granted);
@@ -207,17 +547,13 @@
     }
 
     if (!showFeedback) return;
-    if (!state.ok) {
-      showToast(state.error || "Ошибка проверки обновлений", true);
-    } else {
-      showToast(`У вас актуальная версия v${currentVersion}`);
-    }
+    if (!state.ok) showToast(state.error || "Ошибка проверки обновлений", true);
+    else showToast(`У вас актуальная версия v${currentVersion}`);
   }
 
   function renderPeers() {
     peerListEl.innerHTML = "";
     peerSection.classList.toggle("hidden", peers.length === 0);
-    const myFp = currentState ? currentState.fingerprint : "";
     for (const peer of peers) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -235,13 +571,11 @@
       addr.textContent = `${peer.host}:${peer.port}`;
       badges.appendChild(addr);
 
-      if (peer.fingerprint) {
-        const match = myFp && peer.fingerprint === myFp;
-        const keyBadge = document.createElement("span");
-        keyBadge.className = match ? "peer-key peer-key-ok" : "peer-key peer-key-warn";
-        keyBadge.textContent = match ? "✓" : "!";
-        keyBadge.title = match ? "Ключи совпадают" : "Ключ не совпадает";
-        badges.appendChild(keyBadge);
+      if (peer.platform) {
+        const plat = document.createElement("span");
+        plat.className = "peer-plat";
+        plat.textContent = peer.platform;
+        badges.appendChild(plat);
       }
 
       btn.appendChild(name);
@@ -279,12 +613,8 @@
     if (typeof state.corner_radius === "number") {
       document.documentElement.style.setProperty("--corner-radius", `${state.corner_radius}px`);
     }
-    if (typeof state.opacity === "number") {
-      card.style.opacity = String(state.opacity);
-    }
-    if (typeof state.hud_pinned === "boolean") {
-      hudPinned = state.hud_pinned;
-    }
+    if (typeof state.opacity === "number") card.style.opacity = String(state.opacity);
+    if (typeof state.hud_pinned === "boolean") hudPinned = state.hud_pinned;
     if (state.version) {
       currentVersion = state.version;
       versionLabel.textContent = `v${currentVersion}`;
@@ -293,11 +623,14 @@
       peers = state.peers;
       renderPeers();
     }
+    if (state.host_state) {
+      hostState = state.host_state;
+    }
 
     const st = state.status || "disconnected";
     statusDot.className = "status-dot";
     if (st === "connected") statusDot.classList.add("dot-connected");
-    else if (st === "connecting") statusDot.classList.add("dot-connecting");
+    else if (st === "connecting" || st === "awaiting_approval") statusDot.classList.add("dot-connecting");
     else if (st === "paused") statusDot.classList.add("dot-paused");
     else if (st === "error") statusDot.classList.add("dot-error");
     else statusDot.classList.add("dot-idle");
@@ -322,7 +655,7 @@
     pillEnc.textContent = encLabel;
     pillBackend.textContent = backendLabel;
     pillBackend.classList.toggle("is-fallback", backendLabel === "mss");
-    statsPill.classList.toggle("hidden", st === "disconnected");
+    statsPill.classList.toggle("hidden", st === "disconnected" || st === "awaiting_approval");
     statsPill.classList.toggle("is-pinned", hudPinned);
     btnPin.classList.toggle("is-active", hudPinned);
     btnPin.setAttribute("aria-pressed", String(hudPinned));
@@ -344,29 +677,30 @@
 
     footerStatus.textContent = state.enable_encryption === false
       ? "Локальная сеть · без шифрования"
-      : "Локальная сеть · AES-256-GCM";
+      : "Локальная сеть · X25519 + AES-256-GCM";
 
-    const showOverlay = st === "disconnected" || st === "connecting" || st === "error";
-    if (st === "disconnected") hasFrame = false;
+    const showOverlay = st === "disconnected" || st === "connecting" || st === "awaiting_approval" || st === "error";
+    if (st === "disconnected" || st === "awaiting_approval") hasFrame = false;
     overlay.classList.toggle("visible", showOverlay || (!hasFrame && st !== "paused"));
     card.classList.toggle("force-hud", st === "paused" || st === "error");
 
     const errMsg = String(state.error_message || "").trim();
     const isPermErr = errMsg.toLowerCase().includes("запись экрана") || errMsg.toLowerCase().includes("screen recording");
-    if (isPermErr) {
-      permBanner.classList.remove("hidden");
-    }
+    if (isPermErr) permBanner.classList.remove("hidden");
 
-    const showErrBanner = Boolean(errMsg && !isPermErr);
+    const showErrBanner = Boolean(errMsg && !isPermErr && st !== "connecting");
     errorBanner.classList.toggle("hidden", !showErrBanner);
     errorText.textContent = showErrBanner ? errMsg : "";
 
-    if (st === "connecting") {
+    if (st === "awaiting_approval") {
+      overlayTitle.textContent = "Ожидание подтверждения…";
+      overlayMessage.textContent = `На ${state.peer_name || "удалённом ПК"} нужно нажать «Принять».`;
+    } else if (st === "connecting") {
       overlayTitle.textContent = "Подключение…";
-      overlayMessage.textContent = state.peer_name || `${state.target_host}:${state.target_port}`;
+      overlayMessage.textContent = errMsg || state.peer_name || `${state.target_host}:${state.target_port}`;
     } else if (st === "error") {
-      overlayTitle.textContent = "Ошибка потока";
-      overlayMessage.textContent = isPermErr ? "Выдайте разрешение и повторите подключение." : "Проверьте адрес, порт и секретный ключ.";
+      overlayTitle.textContent = "Подключение не выполнено";
+      overlayMessage.textContent = isPermErr ? "Выдайте разрешение и повторите попытку." : "Попробуйте снова или проверьте устройство.";
     } else if (st === "connected" && !hasFrame) {
       overlayTitle.textContent = "Ожидание кадра…";
       overlayMessage.textContent = "Соединение установлено. Ожидаем первый кадр с экрана.";
@@ -376,6 +710,8 @@
         ? "Выберите устройство в сети или введите IP вручную"
         : "Поиск устройств в сети… или введите IP:порт вручную";
     }
+
+    renderHostState();
   }
 
   function connectLocalBridge() {
@@ -397,6 +733,9 @@
           } else if (msg.type === "peers" && Array.isArray(msg.peers)) {
             peers = msg.peers;
             renderPeers();
+          } else if (msg.type === "host_state" && msg.host_state) {
+            hostState = msg.host_state;
+            renderHostState();
           } else if (msg.type === "permission" && msg.permission) {
             applyPermissionState(msg.permission);
           } else if (msg.type === "update" && msg.update_state) {
@@ -421,11 +760,7 @@
         }, 600);
       }
     };
-
-    ws.onerror = () => {
-      try { ws.close(); } catch (_) {}
-    };
-
+    ws.onerror = () => { try { ws.close(); } catch (_) {} };
     localWs = ws;
   }
 
@@ -445,40 +780,16 @@
     }
   }
 
-  // Действия UI
-  btnClose.addEventListener("click", () => {
-    const a = api();
-    if (a) a.hide_viewer();
-  });
-
-  btnPause.addEventListener("click", () => {
-    const a = api();
-    if (a) a.toggle_pause();
-  });
-
+  btnClose.addEventListener("click", () => { const a = api(); if (a) a.hide_viewer(); });
+  btnPause.addEventListener("click", () => { const a = api(); if (a) a.toggle_pause(); });
   btnPin.addEventListener("click", togglePinHud);
   btnPillPin.addEventListener("click", togglePinHud);
-
-  btnSettings.addEventListener("click", () => {
-    const a = api();
-    if (a) a.open_settings();
-  });
-
-  btnOverlaySettings.addEventListener("click", () => {
-    const a = api();
-    if (a) a.open_settings();
-  });
-
-  btnSelfView.addEventListener("click", () => {
-    const a = api();
-    if (a) a.connect_self();
-  });
-
+  btnSettings.addEventListener("click", () => { const a = api(); if (a) a.open_settings(); });
+  btnOverlaySettings.addEventListener("click", () => { const a = api(); if (a) a.open_settings(); });
+  btnSelfView.addEventListener("click", () => { const a = api(); if (a) a.connect_self(); });
   btnFit.addEventListener("click", () => {
     const a = api();
-    if (a && lastFrameWidth > 0 && lastFrameHeight > 0) {
-      a.fit_aspect_ratio(lastFrameWidth, lastFrameHeight);
-    }
+    if (a && lastFrameWidth > 0 && lastFrameHeight > 0) a.fit_aspect_ratio(lastFrameWidth, lastFrameHeight);
   });
 
   btnPermReset.addEventListener("click", () => {
@@ -498,9 +809,7 @@
     const a = api();
     if (!a) return;
     a.open_screen_recording_settings()
-      .then((res) => {
-        if (res && !res.ok) showToast(res.error || "Не удалось открыть настройки", true);
-      })
+      .then((res) => { if (res && !res.ok) showToast(res.error || "Не удалось открыть настройки", true); })
       .catch((err) => showToast(`Ошибка: ${err}`, true));
   });
 
@@ -513,10 +822,7 @@
     a.check_for_updates()
       .then((res) => applyUpdateState(res, true))
       .catch((err) => showToast(`Ошибка проверки: ${err}`, true))
-      .finally(() => {
-        checkingUpdate = false;
-        btnVersion.disabled = false;
-      });
+      .finally(() => { checkingUpdate = false; btnVersion.disabled = false; });
   });
 
   btnDoUpdate.addEventListener("click", () => {
@@ -528,26 +834,19 @@
     a.install_update()
       .then((res) => {
         if (res && res.ok) {
-          if (res.mode === "restart") {
-            showToast("Установка… приложение перезапустится");
-          } else {
+          if (res.mode === "restart") showToast("Установка… приложение перезапустится");
+          else {
             showToast(res.message || "Готово");
-            installingUpdate = false;
-            btnDoUpdate.disabled = false;
-            btnDoUpdate.textContent = "Обновить";
+            installingUpdate = false; btnDoUpdate.disabled = false; btnDoUpdate.textContent = "Обновить";
           }
         } else {
           showToast((res && res.error) || "Ошибка обновления", true);
-          installingUpdate = false;
-          btnDoUpdate.disabled = false;
-          btnDoUpdate.textContent = "Обновить";
+          installingUpdate = false; btnDoUpdate.disabled = false; btnDoUpdate.textContent = "Обновить";
         }
       })
       .catch((err) => {
         showToast(`Ошибка обновления: ${err}`, true);
-        installingUpdate = false;
-        btnDoUpdate.disabled = false;
-        btnDoUpdate.textContent = "Обновить";
+        installingUpdate = false; btnDoUpdate.disabled = false; btnDoUpdate.textContent = "Обновить";
       });
   });
 
@@ -571,80 +870,49 @@
     if (a) a.connect_target(host, port, host === "127.0.0.1" || host === "localhost");
   });
 
-  // Горячие клавиши при фокусе на окне
   window.addEventListener("keydown", (e) => {
-    if (document.activeElement && document.activeElement.tagName === "INPUT") {
+    if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "SELECT")) {
       if (e.key === "Escape") document.activeElement.blur();
       return;
     }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      const a = api();
-      if (a) a.hide_viewer();
-    } else if (e.code === "Space") {
-      e.preventDefault();
-      const a = api();
-      if (a) a.toggle_pause();
-    }
+    if (e.key === "Escape") { e.preventDefault(); const a = api(); if (a) a.hide_viewer(); }
+    else if (e.code === "Space") { e.preventDefault(); const a = api(); if (a) a.toggle_pause(); }
   });
 
-  // Перепроверка разрешения 1 раз при возврате фокуса или видимости окна
   window.addEventListener("focus", recheckPermissionOnce);
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) recheckPermissionOnce();
-  });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) recheckPermissionOnce(); });
 
-  // Ручное изменение размера безрамочного окна
-  let resizing = false;
-  let resizeStartX = 0;
-  let resizeStartY = 0;
-  let resizeStartW = 0;
-  let resizeStartH = 0;
-  let resizeRaf = 0;
-
+  let resizing = false, resizeStartX = 0, resizeStartY = 0, resizeStartW = 0, resizeStartH = 0, resizeRaf = 0;
   resizeGrip.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    resizing = true;
-    resizeStartX = e.screenX;
-    resizeStartY = e.screenY;
-    resizeStartW = window.outerWidth || window.innerWidth;
-    resizeStartH = window.outerHeight || window.innerHeight;
+    e.preventDefault(); e.stopPropagation();
+    resizing = true; resizeStartX = e.screenX; resizeStartY = e.screenY;
+    resizeStartW = window.outerWidth || window.innerWidth; resizeStartH = window.outerHeight || window.innerHeight;
     resizeGrip.setPointerCapture(e.pointerId);
   });
-
   resizeGrip.addEventListener("pointermove", (e) => {
     if (!resizing) return;
     const nextW = Math.max(260, Math.round(resizeStartW + (e.screenX - resizeStartX)));
     const nextH = Math.max(160, Math.round(resizeStartH + (e.screenY - resizeStartY)));
     if (resizeRaf) cancelAnimationFrame(resizeRaf);
-    resizeRaf = requestAnimationFrame(() => {
-      const a = api();
-      if (a) a.resize_window(nextW, nextH);
-    });
+    resizeRaf = requestAnimationFrame(() => { const a = api(); if (a) a.resize_window(nextW, nextH); });
   });
-
   resizeGrip.addEventListener("pointerup", (e) => {
-    if (!resizing) return;
-    resizing = false;
+    if (!resizing) return; resizing = false;
     try { resizeGrip.releasePointerCapture(e.pointerId); } catch (_) {}
   });
 
-  if (typeof ResizeObserver === "function") {
-    new ResizeObserver(() => updateCachedCanvasSize()).observe(canvas);
-  }
+  if (typeof ResizeObserver === "function") new ResizeObserver(() => updateCachedCanvasSize()).observe(canvas);
   window.addEventListener("resize", () => updateCachedCanvasSize());
 
   window.addEventListener("pywebviewready", () => {
     const a = api();
     if (!a) return;
     a.get_state().then(applyState).catch(() => {});
-    if (typeof a.get_permission_state === "function") {
-      a.get_permission_state().then(applyPermissionState).catch(() => {});
+    if (typeof a.get_host_state === "function") {
+      a.get_host_state().then((hs) => { hostState = hs; renderHostState(); }).catch(() => {});
     }
-    if (typeof a.get_update_state === "function") {
-      a.get_update_state().then((st) => applyUpdateState(st, false)).catch(() => {});
-    }
+    if (typeof a.get_permission_state === "function") a.get_permission_state().then(applyPermissionState).catch(() => {});
+    if (typeof a.get_update_state === "function") a.get_update_state().then((st) => applyUpdateState(st, false)).catch(() => {});
   });
 
   updateCachedCanvasSize();

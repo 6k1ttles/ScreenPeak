@@ -159,18 +159,31 @@ class TestUpdaterPure(unittest.TestCase):
             from screenpeek.updater import _apply_macos_update
 
             fake_proc = mock.Mock(returncode=0, stdout=plist_out, stderr=b"")
+            updater_log = Path(tmp) / "ScreenPeak-updater.log"
             with mock.patch("screenpeek.updater.subprocess.run", return_value=fake_proc), mock.patch(
                 "screenpeek.updater.subprocess.Popen"
             ) as popen_mock:
-                res = _apply_macos_update(dmg, executable_path=exe, bundle_id="com.6k1ttles.screenpeek")
+                res = _apply_macos_update(
+                    dmg,
+                    executable_path=exe,
+                    bundle_id="com.6k1ttles.screenpeek",
+                    wait_pids=[1111, 2222],
+                    log_path=updater_log,
+                )
 
             self.assertTrue(res["ok"])
             self.assertEqual(res["mode"], "restart")
             cmd_args = popen_mock.call_args[0][0]
             self.assertEqual(cmd_args[0], "sh")
-            self.assertIn('tccutil reset ScreenCapture "$4"', cmd_args[2])
-            self.assertIn('open -n "$1"', cmd_args[2])
+            script = cmd_args[2]
+            self.assertIn("for pid in 1111 2222;", script)
+            self.assertIn('while kill -0 "$pid"', script)
+            self.assertIn('rm -rf "$old_app" && ditto "$new_app" "$old_app"', script)
+            self.assertIn('hdiutil detach "$mount" -quiet', script)
+            self.assertIn('tccutil reset ScreenCapture "$bundle_id"', script)
+            self.assertIn('open -n "$old_app"', script)
             self.assertEqual(cmd_args[7], "com.6k1ttles.screenpeek")
+            self.assertEqual(cmd_args[8], str(updater_log))
             self.assertEqual(popen_mock.call_args.kwargs["start_new_session"], True)
 
 

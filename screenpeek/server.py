@@ -1,12 +1,9 @@
 """aiohttp WebSocket streaming server (/stream) and REST info endpoint (/info).
 
-Key MVP properties:
-1. Strict on-demand capture: the capturer runs ONLY while at least one
-   authenticated, unpaused viewer is connected. Zero CPU/traffic when idle.
-2. Static frame skipping: unchanged frames are not re-encoded or resent;
-   a tiny keepalive packet is sent every ``keepalive_interval`` seconds.
-3. Backpressure (drop-oldest): each client has a single-slot LatestFrameSlot
-   so slow receivers always get the freshest frame with minimal latency.
+Supports zero-config LAN pairing (approval prompt + temporary trust + temporary
+block + persistent device history via PeerStore) and automatic per-session
+X25519 + AES-256-GCM encryption. Legacy Bearer auth can still be enforced via
+``require_auth=True``.
 """
 
 from __future__ import annotations
@@ -15,6 +12,7 @@ import asyncio
 import ctypes
 import logging
 import platform
+import secrets
 import sys
 import threading
 import time
@@ -34,7 +32,8 @@ from .capture import (
 )
 from .codec import FrameEncoder, JpegEncoder, compute_frame_signature
 from .config import ScreenPeekConfig
-from .crypto import SecurityContext
+from .crypto import SecurityContext, derive_session_cipher, generate_ephemeral_keypair
+from .peers import PeerStore
 from .protocol import (
     RESERVED_INPUT_TYPES,
     CodecType,
@@ -48,6 +47,8 @@ from .protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+APPROVAL_TIMEOUT_SEC = 90.0
 
 
 @dataclass
@@ -78,16 +79,11 @@ class LatestFrameSlot:
         self.dropped_count = 0
 
     def put(self, frame: PendingFrame) -> bool:
-        """Store ``frame``, dropping an older unsent video frame if present.
-
-        Returns True if an older video frame was dropped.
-        """
         dropped = False
         with self._lock:
             existing = self._item
             if existing is not None:
                 if frame.msg_type == MessageType.VIDEO_KEEPALIVE and existing.msg_type == MessageType.VIDEO_FRAME:
-                    # Never overwrite a real pending video frame with a keepalive.
                     return False
                 if existing.msg_type == MessageType.VIDEO_FRAME:
                     self.dropped_count += 1
@@ -117,12 +113,45 @@ class LatestFrameSlot:
 
 
 @dataclass
+class PendingApproval:
+    """Incoming connection waiting for host approve / decline / block."""
+
+    request_id: str
+    device_id: str
+    device_name: str
+    ip: str
+    platform: str
+    session_count: int
+    created_at: float
+    event: asyncio.Event
+    decision: str = "pending"  # pending | approve | decline | block
+    trust_minutes: float = 0.0
+    block_minutes: float = 60.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "device_id": self.device_id,
+            "device_name": self.device_name,
+            "ip": self.ip,
+            "platform": self.platform,
+            "session_count": self.session_count,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass
 class ClientSession:
-    """State for a single authenticated WebSocket viewer."""
+    """State for a single connected WebSocket viewer."""
 
     client_id: int
     ws: web.WebSocketResponse
     slot: LatestFrameSlot
+    device_id: str = ""
+    device_name: str = ""
+    remote_ip: str = ""
+    platform: str = ""
+    connected_at: float = field(default_factory=time.time)
     monitor_idx: int = 0
     target_fps: int = 30
     jpeg_quality: int = 80
@@ -139,9 +168,20 @@ class ClientSession:
     sender_task: asyncio.Task[None] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
+    def to_active_dict(self) -> dict[str, Any]:
+        return {
+            "client_id": self.client_id,
+            "device_id": self.device_id,
+            "device_name": self.device_name or self.remote_ip or f"Клиент #{self.client_id}",
+            "ip": self.remote_ip,
+            "platform": self.platform,
+            "connected_at": self.connected_at,
+            "paused": self.paused,
+        }
+
 
 class ScreenPeekServer:
-    """Async WebSocket/REST server for ScreenPeek Phase 1."""
+    """Async WebSocket/REST server for ScreenPeak Phase 1."""
 
     def __init__(
         self,
@@ -149,11 +189,20 @@ class ScreenPeekServer:
         *,
         capturer_factory: Callable[..., ScreenCapturer] | None = None,
         encoder_factory: Callable[[], FrameEncoder] | None = None,
+        peer_store: PeerStore | None = None,
+        on_host_state_changed: Callable[[dict[str, Any]], None] | None = None,
+        on_incoming_request: Callable[[dict[str, Any]], None] | None = None,
+        require_auth: bool = False,
         debug_perf: bool = False,
     ) -> None:
         self._config = config
         self._debug_perf = bool(debug_perf)
+        self._require_auth = bool(require_auth)
         self._security = SecurityContext(config.shared_secret)
+        self._peer_store = peer_store or PeerStore()
+        self._on_host_state_changed = on_host_state_changed
+        self._on_incoming_request = on_incoming_request
+
         self._capturer_factory = capturer_factory or create_capturer
         self._encoder_factory = encoder_factory or JpegEncoder
         self._encoder: FrameEncoder | None = None
@@ -167,6 +216,9 @@ class ScreenPeekServer:
         self._clients: dict[int, ClientSession] = {}
         self._next_client_id = 1
 
+        self._pending_lock = threading.Lock()
+        self._pending: dict[str, PendingApproval] = {}
+
         self._capture_thread: threading.Thread | None = None
         self._capture_stop = threading.Event()
         self._active_capture_backend: str = "idle"
@@ -174,7 +226,6 @@ class ScreenPeekServer:
         self._monitors_lock = threading.Lock()
         self._last_error: str = ""
 
-        # Lightweight rolling telemetry reported in pong packets
         self._stats_lock = threading.Lock()
         self._capture_fps: float = 0.0
         self._sent_fps: float = 0.0
@@ -182,7 +233,6 @@ class ScreenPeekServer:
         self._total_skipped_static: int = 0
         self._total_dropped: int = 0
         self._frame_seq: int = 0
-        # Detailed send-stage timings for --debug-perf
         self._perf_send_count: int = 0
         self._perf_send_ms_sum: float = 0.0
         self._perf_send_ms_max: float = 0.0
@@ -191,6 +241,10 @@ class ScreenPeekServer:
     @property
     def security(self) -> SecurityContext:
         return self._security
+
+    @property
+    def peer_store(self) -> PeerStore:
+        return self._peer_store
 
     @property
     def port(self) -> int:
@@ -217,12 +271,151 @@ class ScreenPeekServer:
             return "unavailable"
 
     def update_config(self, config: ScreenPeekConfig) -> None:
-        """Apply updated runtime configuration (secret, cursor, encryption, keepalive)."""
         old_secret = self._config.shared_secret
         self._config = config
         if config.shared_secret != old_secret:
             self._security = SecurityContext(config.shared_secret)
-            logger.info("Server shared secret updated (fingerprint %s)", self._security.fingerprint)
+            logger.info("Server secret updated (fingerprint %s)", self._security.fingerprint)
+
+    def get_host_state(self) -> dict[str, Any]:
+        with self._pending_lock:
+            pending = [p.to_dict() for p in self._pending.values()]
+        with self._clients_lock:
+            active = [c.to_active_dict() for c in self._clients.values() if not c.ws.closed]
+        return {
+            "pending_requests": pending,
+            "active_sessions": active,
+            "devices": self._peer_store.list_devices(),
+        }
+
+    def _emit_host_state(self) -> None:
+        if self._on_host_state_changed is None:
+            return
+        try:
+            self._on_host_state_changed(self.get_host_state())
+        except Exception:
+            logger.exception("on_host_state_changed callback failed")
+
+    # ------------------------------------------------------------------
+    # Host control actions (thread-safe, called from UI / IPC)
+    # ------------------------------------------------------------------
+
+    def approve_request(self, request_id: str, *, trust_minutes: float = 0.0) -> dict[str, Any]:
+        with self._pending_lock:
+            req = self._pending.get(str(request_id))
+        if req is None:
+            return {"ok": False, "error": "Запрос уже неактуален"}
+        req.decision = "approve"
+        req.trust_minutes = max(0.0, float(trust_minutes or 0.0))
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(req.event.set)
+        return {"ok": True}
+
+    def decline_request(self, request_id: str) -> dict[str, Any]:
+        with self._pending_lock:
+            req = self._pending.get(str(request_id))
+        if req is None:
+            return {"ok": False, "error": "Запрос уже неактуален"}
+        req.decision = "decline"
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(req.event.set)
+        return {"ok": True}
+
+    def block_request(self, request_id: str, *, block_minutes: float = 60.0) -> dict[str, Any]:
+        with self._pending_lock:
+            req = self._pending.get(str(request_id))
+        if req is None:
+            return {"ok": False, "error": "Запрос уже неактуален"}
+        req.decision = "block"
+        req.block_minutes = max(1.0, float(block_minutes or 60.0))
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(req.event.set)
+        return {"ok": True}
+
+    def _schedule_close_ws(self, ws: web.WebSocketResponse, message: str = "Отключено хостом") -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running() or ws.closed:
+            return
+
+        async def _close() -> None:
+            try:
+                await self._send_control(ws, "rejected", {"reason": "disconnected", "message": message})
+                await ws.close(code=1000, message=message.encode("utf-8", errors="ignore")[:100])
+            except Exception:
+                pass
+
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(_close()))
+
+    def disconnect_client(self, client_id: int) -> dict[str, Any]:
+        with self._clients_lock:
+            session = self._clients.get(int(client_id))
+        if session is None:
+            return {"ok": False, "error": "Сессия не найдена"}
+        self._schedule_close_ws(session.ws, "Сессия завершена принимающим компьютером.")
+        return {"ok": True}
+
+    def disconnect_all_clients(self) -> dict[str, Any]:
+        with self._clients_lock:
+            sessions = list(self._clients.values())
+        for session in sessions:
+            self._schedule_close_ws(session.ws, "Сессия завершена принимающим компьютером.")
+        return {"ok": True, "count": len(sessions)}
+
+    def block_device(self, device_id: str, *, minutes: float = 60.0) -> dict[str, Any]:
+        did = str(device_id).strip()
+        if not did:
+            return {"ok": False, "error": "Не указан ID устройства"}
+        rec = self._peer_store.set_block(did, max(1.0, float(minutes or 60.0)))
+        with self._clients_lock:
+            active_for_device = [c for c in self._clients.values() if c.device_id == did]
+        for session in active_for_device:
+            self._schedule_close_ws(session.ws, "Устройство заблокировано.")
+        self._emit_host_state()
+        return {"ok": True, "device": rec.to_dict()}
+
+    def unblock_device(self, device_id: str) -> dict[str, Any]:
+        rec = self._peer_store.unblock(device_id)
+        self._emit_host_state()
+        return {"ok": rec is not None, "device": rec.to_dict() if rec else None}
+
+    def set_trust(self, device_id: str, *, minutes: float = 60.0) -> dict[str, Any]:
+        did = str(device_id).strip()
+        if not did:
+            return {"ok": False, "error": "Не указан ID устройства"}
+        rec = self._peer_store.set_trust(did, max(0.0, float(minutes or 0.0)))
+        self._emit_host_state()
+        return {"ok": True, "device": rec.to_dict()}
+
+    def clear_trust(self, device_id: str) -> dict[str, Any]:
+        rec = self._peer_store.clear_trust(device_id)
+        self._emit_host_state()
+        return {"ok": rec is not None, "device": rec.to_dict() if rec else None}
+
+    def handle_host_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = payload or {}
+        if action == "approve_request":
+            return self.approve_request(str(data.get("request_id") or ""), trust_minutes=float(data.get("trust_minutes") or 0))
+        if action == "decline_request":
+            return self.decline_request(str(data.get("request_id") or ""))
+        if action == "block_request":
+            return self.block_request(str(data.get("request_id") or ""), block_minutes=float(data.get("block_minutes") or 60))
+        if action == "disconnect_client":
+            return self.disconnect_client(int(data.get("client_id") or 0))
+        if action == "disconnect_all":
+            return self.disconnect_all_clients()
+        if action == "block_device":
+            return self.block_device(str(data.get("device_id") or ""), minutes=float(data.get("minutes") or 60))
+        if action == "unblock_device":
+            return self.unblock_device(str(data.get("device_id") or ""))
+        if action == "set_trust":
+            return self.set_trust(str(data.get("device_id") or ""), minutes=float(data.get("minutes") or 60))
+        if action == "clear_trust":
+            return self.clear_trust(str(data.get("device_id") or ""))
+        return {"ok": False, "error": f"Неизвестное действие: {action}"}
+
+    # ------------------------------------------------------------------
+    # HTTP / WebSocket lifecycle
+    # ------------------------------------------------------------------
 
     def _build_app(self) -> web.Application:
         app = web.Application()
@@ -232,7 +425,6 @@ class ScreenPeekServer:
         return app
 
     async def start(self) -> None:
-        """Start the aiohttp HTTP/WebSocket server."""
         self._loop = asyncio.get_running_loop()
         if self._encoder is None:
             self._encoder = self._encoder_factory()
@@ -248,7 +440,6 @@ class ScreenPeekServer:
         )
         await self._site.start()
 
-        # Resolve ephemeral port when config.port == 0 (useful in tests).
         server = getattr(self._site, "_server", None)
         if server and getattr(server, "sockets", None):
             sock_addr = server.sockets[0].getsockname()
@@ -256,16 +447,23 @@ class ScreenPeekServer:
                 self._bound_port = int(sock_addr[1])
 
         logger.info(
-            "ScreenPeek server listening on %s:%d (encoder=%s, enc=%s, fp=%s)",
+            "ScreenPeak server listening on %s:%d (encoder=%s, enc=%s, require_auth=%s)",
             self._config.bind_host,
             self._bound_port,
             self._encoder.backend_name,
             self._config.enable_encryption,
-            self._security.fingerprint,
+            self._require_auth,
         )
 
     async def stop(self) -> None:
-        """Disconnect all viewers, stop capture immediately, and close HTTP server."""
+        # Cancel any pending approval waiters immediately so shutdown never hangs.
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for req in pending:
+            req.decision = "decline"
+            req.event.set()
+
         with self._clients_lock:
             clients = list(self._clients.values())
             self._clients.clear()
@@ -274,7 +472,10 @@ class ScreenPeekServer:
             if client.sender_task is not None:
                 client.sender_task.cancel()
             try:
-                await client.ws.close(code=1001, message=b"Server shutting down")
+                await asyncio.wait_for(
+                    client.ws.close(code=1001, message=b"Server shutting down"),
+                    timeout=0.5,
+                )
             except Exception:
                 pass
 
@@ -282,24 +483,23 @@ class ScreenPeekServer:
 
         if self._site is not None:
             try:
-                await self._site.stop()
+                await asyncio.wait_for(self._site.stop(), timeout=0.8)
             except Exception:
                 pass
             self._site = None
         if self._runner is not None:
             try:
-                await self._runner.cleanup()
+                await asyncio.wait_for(self._runner.cleanup(), timeout=0.8)
             except Exception:
                 pass
             self._runner = None
-        logger.info("ScreenPeek server stopped")
+        logger.info("ScreenPeak server stopped")
 
     def _is_authorized(self, request: web.Request) -> bool:
         auth_header = request.headers.get("Authorization")
         return self._security.authenticator.verify_header(auth_header)
 
     def _probe_monitors_sync(self) -> list[MonitorInfo]:
-        """Query available monitors without leaving any capture stream running."""
         with self._monitors_lock:
             if self._monitors_cache and self.is_capturing:
                 return list(self._monitors_cache)
@@ -335,7 +535,7 @@ class ScreenPeekServer:
         return web.json_response({"ok": True, "app": __app_name__, "version": __version__})
 
     async def _handle_info(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
+        if self._require_auth and not self._is_authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
 
         loop = asyncio.get_running_loop()
@@ -358,14 +558,186 @@ class ScreenPeekServer:
         return web.json_response(payload)
 
     async def _handle_stream(self, request: web.Request) -> web.StreamResponse:
-        if not self._is_authorized(request):
+        bearer_ok = self._is_authorized(request)
+        if self._require_auth and not bearer_ok:
             return web.Response(status=401, text="Unauthorized")
 
         assert self._loop is not None
         ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=1024 * 1024)
         await ws.prepare(request)
 
-        cipher = self._security.create_cipher() if self._config.enable_encryption else None
+        remote_ip = str(request.remote or "")
+        client_device_id = ""
+        client_name = remote_ip or "Устройство"
+        client_platform = ""
+        client_pub = ""
+        initial_hello: dict[str, Any] | None = None
+
+        # Zero-config pairing: wait briefly for hello to identify device_id + ephemeral X25519 key.
+        if not self._require_auth:
+            try:
+                first_msg = await asyncio.wait_for(ws.receive(), timeout=10.0)
+            except asyncio.TimeoutError:
+                await ws.close(code=1008, message=b"Hello timeout")
+                return ws
+            if first_msg.type != WSMsgType.TEXT:
+                await ws.close(code=1008, message=b"Expected hello")
+                return ws
+            try:
+                decoded_hello = decode_control_message(first_msg.data)
+            except ProtocolError as exc:
+                await self._send_control(ws, "error", {"code": "bad_message", "message": str(exc)})
+                await ws.close(code=1008)
+                return ws
+            if decoded_hello.get("type") != "hello":
+                await self._send_control(ws, "error", {"code": "expected_hello", "message": "Expected hello message"})
+                await ws.close(code=1008)
+                return ws
+
+            initial_hello = decoded_hello
+            client_device_id = str(decoded_hello.get("device_id") or "").strip() or f"ip-{remote_ip}"
+            client_name = str(decoded_hello.get("device_name") or remote_ip or "Устройство").strip()[:64]
+            client_platform = str(decoded_hello.get("platform") or "").strip()[:32]
+            client_pub = str(decoded_hello.get("client_pub") or "").strip()
+
+            is_self = client_device_id == self._config.device_id
+            if not is_self:
+                if self._peer_store.is_blocked(client_device_id):
+                    rec = self._peer_store.get(client_device_id)
+                    label = rec.status()[1] if rec else "Заблокировано"
+                    logger.info("Auto-rejected blocked device %s (%s) from %s", client_name, client_device_id, remote_ip)
+                    await self._send_control(
+                        ws,
+                        "rejected",
+                        {
+                            "reason": "blocked",
+                            "message": f"Подключение отклонено ({label}).",
+                        },
+                    )
+                    await ws.close(code=1008, message=b"Blocked")
+                    return ws
+
+                if not self._peer_store.is_trusted(client_device_id):
+                    rec = self._peer_store.record_seen(
+                        client_device_id,
+                        device_name=client_name,
+                        ip=remote_ip,
+                        platform=client_platform,
+                    )
+                    request_id = secrets.token_hex(6)
+                    approval = PendingApproval(
+                        request_id=request_id,
+                        device_id=client_device_id,
+                        device_name=client_name,
+                        ip=remote_ip,
+                        platform=client_platform,
+                        session_count=rec.session_count,
+                        created_at=time.time(),
+                        event=asyncio.Event(),
+                    )
+                    with self._pending_lock:
+                        self._pending[request_id] = approval
+                    logger.info(
+                        "Incoming request %s from %s (%s, ip=%s, sessions=%d)",
+                        request_id,
+                        client_name,
+                        client_device_id,
+                        remote_ip,
+                        rec.session_count,
+                    )
+                    await self._send_control(
+                        ws,
+                        "awaiting_approval",
+                        {
+                            "request_id": request_id,
+                            "device_name": self._config.device_name,
+                        },
+                    )
+                    self._emit_host_state()
+                    if self._on_incoming_request is not None:
+                        try:
+                            self._on_incoming_request(approval.to_dict())
+                        except Exception:
+                            logger.exception("on_incoming_request callback failed")
+
+                    deadline = time.monotonic() + APPROVAL_TIMEOUT_SEC
+                    try:
+                        while not approval.event.is_set() and not ws.closed and time.monotonic() < deadline:
+                            try:
+                                await asyncio.wait_for(approval.event.wait(), timeout=0.25)
+                            except asyncio.TimeoutError:
+                                continue
+                    finally:
+                        with self._pending_lock:
+                            self._pending.pop(request_id, None)
+                        self._emit_host_state()
+
+                    if ws.closed:
+                        return ws
+                    if approval.decision == "block":
+                        self._peer_store.set_block(
+                            client_device_id,
+                            approval.block_minutes,
+                            device_name=client_name,
+                            ip=remote_ip,
+                            platform=client_platform,
+                        )
+                        self._emit_host_state()
+                        await self._send_control(
+                            ws,
+                            "rejected",
+                            {
+                                "reason": "blocked",
+                                "message": f"Устройство заблокировано на {int(approval.block_minutes)} мин.",
+                            },
+                        )
+                        await ws.close(code=1008, message=b"Blocked")
+                        return ws
+                    if approval.decision != "approve":
+                        await self._send_control(
+                            ws,
+                            "rejected",
+                            {
+                                "reason": "declined",
+                                "message": "Запрос на подключение отклонён.",
+                            },
+                        )
+                        await ws.close(code=1008, message=b"Declined")
+                        return ws
+                    if approval.trust_minutes > 0:
+                        self._peer_store.set_trust(
+                            client_device_id,
+                            approval.trust_minutes,
+                            device_name=client_name,
+                            ip=remote_ip,
+                            platform=client_platform,
+                        )
+
+            if not is_self:
+                self._peer_store.increment_session(
+                    client_device_id,
+                    device_name=client_name,
+                    ip=remote_ip,
+                    platform=client_platform,
+                )
+
+        # Negotiate encryption: automatic X25519 session cipher when client sent client_pub,
+        # else legacy shared-secret cipher if require_auth=True.
+        server_pub = ""
+        cipher: Any = None
+        if self._config.enable_encryption:
+            if client_pub:
+                try:
+                    priv, server_pub = generate_ephemeral_keypair()
+                    cipher = derive_session_cipher(priv, client_pub)
+                except Exception as exc:
+                    logger.warning("X25519 handshake failed (%s); rejecting client", exc)
+                    await self._send_control(ws, "error", {"code": "crypto_error", "message": str(exc)})
+                    await ws.close(code=1008)
+                    return ws
+            elif self._require_auth:
+                cipher = self._security.create_cipher()
+
         with self._clients_lock:
             client_id = self._next_client_id
             self._next_client_id += 1
@@ -373,40 +745,44 @@ class ScreenPeekServer:
                 client_id=client_id,
                 ws=ws,
                 slot=LatestFrameSlot(self._loop),
+                device_id=client_device_id,
+                device_name=client_name,
+                remote_ip=remote_ip,
+                platform=client_platform,
                 monitor_idx=self._config.selected_monitor,
                 target_fps=self._config.target_fps,
                 jpeg_quality=self._config.jpeg_quality,
                 scale=self._config.scale,
                 cipher=cipher,
             )
+            if initial_hello is not None:
+                self._apply_session_params(session, initial_hello)
             self._clients[client_id] = session
 
-        logger.info("Viewer #%d connected from %s", client_id, request.remote)
+        logger.info("Viewer #%d connected: name=%s id=%s ip=%s", client_id, client_name, client_device_id, remote_ip)
+        self._emit_host_state()
         session.sender_task = asyncio.create_task(self._client_sender_loop(session))
 
-        # Avoid double-initializing dxcam: reuse cached monitors when idle and let
-        # the capture worker probe once and broadcast live monitors + backend.
         with self._monitors_lock:
             monitors = list(self._monitors_cache)
-        await self._send_control(
-            ws,
-            "welcome",
-            {
-                "device_id": self._config.device_id,
-                "device_name": self._config.device_name,
-                "platform": platform.system().lower(),
-                "server_version": __version__,
-                "protocol_version": __protocol_version__,
-                "codec": int(self._encoder.codec_type) if self._encoder else int(CodecType.JPEG),
-                "encoder_backend": self.encoder_backend,
-                "capture_backend": self._active_capture_backend,
-                "encrypted": cipher is not None,
-                "fingerprint": self._security.fingerprint,
-                "active_monitor": session.monitor_idx,
-                "monitors": [m.to_dict() for m in monitors],
-                "error": self._last_error,
-            },
-        )
+        welcome_payload: dict[str, Any] = {
+            "device_id": self._config.device_id,
+            "device_name": self._config.device_name,
+            "platform": platform.system().lower(),
+            "server_version": __version__,
+            "protocol_version": __protocol_version__,
+            "codec": int(self._encoder.codec_type) if self._encoder else int(CodecType.JPEG),
+            "encoder_backend": self.encoder_backend,
+            "capture_backend": self._active_capture_backend,
+            "encrypted": cipher is not None,
+            "fingerprint": self._security.fingerprint,
+            "active_monitor": session.monitor_idx,
+            "monitors": [m.to_dict() for m in monitors],
+            "error": self._last_error,
+        }
+        if server_pub:
+            welcome_payload["server_pub"] = server_pub
+        await self._send_control(ws, "welcome", welcome_payload)
 
         self._ensure_capture_state()
 
@@ -422,6 +798,31 @@ class ScreenPeekServer:
 
         return ws
 
+    def _apply_session_params(self, session: ClientSession, msg: dict[str, Any]) -> bool:
+        changed = False
+        with session._lock:
+            if "monitor_idx" in msg:
+                new_mon = max(0, min(31, int(msg["monitor_idx"])))
+                if new_mon != session.monitor_idx:
+                    session.monitor_idx = new_mon
+                    changed = True
+            if "target_fps" in msg:
+                session.target_fps = max(1, min(60, int(msg["target_fps"])))
+            if "jpeg_quality" in msg:
+                new_q = max(20, min(95, int(msg["jpeg_quality"])))
+                if new_q != session.jpeg_quality:
+                    session.jpeg_quality = new_q
+                    changed = True
+            if "scale" in msg:
+                new_s = round(max(0.25, min(1.0, float(msg["scale"]))), 2)
+                if new_s != session.scale:
+                    session.scale = new_s
+                    changed = True
+            if changed:
+                session.needs_keyframe = True
+                session.last_signature = None
+        return changed
+
     async def _handle_control_message(self, session: ClientSession, raw_text: str) -> None:
         try:
             msg = decode_control_message(raw_text)
@@ -434,31 +835,14 @@ class ScreenPeekServer:
             await self._send_control(
                 session.ws,
                 "error",
-                {"code": "unsupported_in_phase1", "message": "Remote input is reserved for a future phase."},
+                {"code": "unsupported_in_phase1", "message": "Удалённое управление пока не поддерживается."},
             )
             return
 
         if msg_type in ("hello", "configure"):
-            changed = False
-            with session._lock:
-                if "monitor_idx" in msg:
-                    new_mon = max(0, min(31, int(msg["monitor_idx"])))
-                    if new_mon != session.monitor_idx:
-                        session.monitor_idx = new_mon
-                        changed = True
-                if "target_fps" in msg:
-                    session.target_fps = max(1, min(60, int(msg["target_fps"])))
-                if "jpeg_quality" in msg:
-                    new_q = max(20, min(95, int(msg["jpeg_quality"])))
-                    if new_q != session.jpeg_quality:
-                        session.jpeg_quality = new_q
-                        changed = True
-                if "scale" in msg:
-                    new_s = round(max(0.25, min(1.0, float(msg["scale"]))), 2)
-                    if new_s != session.scale:
-                        session.scale = new_s
-                        changed = True
-                if changed or msg_type == "hello":
+            self._apply_session_params(session, msg)
+            if msg_type == "hello":
+                with session._lock:
                     session.needs_keyframe = True
                     session.last_signature = None
             await self._send_control(
@@ -480,6 +864,7 @@ class ScreenPeekServer:
             session.slot.clear()
             await self._send_control(session.ws, "status", {"paused": True})
             self._ensure_capture_state()
+            self._emit_host_state()
             return
 
         if msg_type == "resume":
@@ -489,6 +874,7 @@ class ScreenPeekServer:
                 session.last_signature = None
             await self._send_control(session.ws, "status", {"paused": False})
             self._ensure_capture_state()
+            self._emit_host_state()
             return
 
         if msg_type == "ping":
@@ -536,7 +922,6 @@ class ScreenPeekServer:
         )
 
     async def _client_sender_loop(self, session: ClientSession) -> None:
-        """Dedicated sender draining only the latest frame for this client."""
         try:
             while not session.ws.closed:
                 frame = await session.slot.get(timeout=0.5)
@@ -603,15 +988,15 @@ class ScreenPeekServer:
                 except (asyncio.CancelledError, Exception):
                     pass
             session.slot.clear()
-            logger.info("Viewer #%d disconnected (sent %d frames)", client_id, session.sent_frames)
+            logger.info("Viewer #%d disconnected (%s, sent %d frames)", client_id, session.device_name, session.sent_frames)
         self._ensure_capture_state()
+        self._emit_host_state()
 
     def _has_active_unpaused_clients(self) -> bool:
         with self._clients_lock:
             return any(not c.paused and not c.ws.closed for c in self._clients.values())
 
     def _ensure_capture_state(self) -> None:
-        """Start capture worker if any viewer needs frames; stop immediately otherwise."""
         need_capture = self._has_active_unpaused_clients()
         if need_capture:
             if self._capture_thread is None or not self._capture_thread.is_alive():
@@ -630,7 +1015,7 @@ class ScreenPeekServer:
         thread = self._capture_thread
         if thread is not None and thread.is_alive():
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, lambda: thread.join(timeout=3.0))
+            await loop.run_in_executor(None, lambda: thread.join(timeout=1.5))
         self._capture_thread = None
 
     def _broadcast_monitors(self, monitors: list[MonitorInfo], backend_name: str) -> None:
@@ -650,25 +1035,18 @@ class ScreenPeekServer:
             self._schedule_control(c, "error", {"code": code, "message": message})
 
     def _pace_until(self, deadline: float) -> float:
-        """Sleep accurately until ``deadline`` (perf_counter) while staying responsive to stop.
-
-        Avoids ``threading.Event.wait(timeout)`` on Windows, which quantizes
-        10-16 ms waits up to 15.6-31.2 ms (~30 FPS cap).
-        """
         wait_start = time.perf_counter()
         while not self._capture_stop.is_set():
             remaining = deadline - time.perf_counter()
             if remaining <= 0.0:
                 break
             if remaining > 0.002:
-                # Cap sleep chunk at 50 ms so shutdown/config changes stay snappy.
                 time.sleep(min(remaining - 0.001, 0.05))
             else:
                 time.sleep(0)
         return (time.perf_counter() - wait_start) * 1000.0
 
     def _capture_worker_loop(self) -> None:
-        """Dedicated thread capturing, diffing, encoding, and pushing latest frames."""
         capturer: ScreenCapturer | None = None
         last_frames_by_monitor: dict[int, CapturedFrame] = {}
         last_sig_by_monitor: dict[int, bytes] = {}
@@ -734,10 +1112,8 @@ class ScreenPeekServer:
                     next_deadline += interval
                     now_perf = time.perf_counter()
                     if next_deadline < now_perf - interval:
-                        # Drift guard: never burst-send after a stall or slow frame.
                         next_deadline = now_perf + interval
 
-                # Group active viewers by requested monitor so we grab each display once.
                 clients_by_monitor: dict[int, list[ClientSession]] = {}
                 for client in active_clients:
                     with client._lock:
@@ -791,7 +1167,6 @@ class ScreenPeekServer:
                     if grabbed is None:
                         continue
 
-                    # Cache encoded JPEG per unique (quality, scale) within this monitor tick.
                     encoded_cache: dict[tuple[int, float], tuple[bytes, int, int, float]] = {}
                     now_mono = time.monotonic()
 
@@ -899,12 +1274,6 @@ class ScreenPeekServer:
                         total_drop = self._total_dropped
 
                     if self._debug_perf:
-                        avg_grab = grab_ms_sum / max(1, grab_calls)
-                        avg_sig = sig_ms_sum / max(1, sig_calls)
-                        avg_enc = enc_ms_sum / max(1, enc_calls)
-                        avg_send = send_sum / max(1, send_cnt)
-                        avg_wait = wait_ms_sum / max(1, tick_calls)
-                        avg_kb = (send_bytes / max(1, send_cnt)) / 1024.0
                         logger.info(
                             "[PERF srv] fps=%.1f/%d cap=%.1f | grab=%.2f(max %.2f)ms sig=%.2fms "
                             "enc=%.2f(max %.2f)ms encrypt_send=%.2f(max %.2f)ms wait=%.2fms | "
@@ -912,15 +1281,15 @@ class ScreenPeekServer:
                             sent_fps,
                             max_fps,
                             cap_fps,
-                            avg_grab,
+                            grab_ms_sum / max(1, grab_calls),
                             grab_ms_max,
-                            avg_sig,
-                            avg_enc,
+                            sig_ms_sum / max(1, sig_calls),
+                            enc_ms_sum / max(1, enc_calls),
                             enc_ms_max,
-                            avg_send,
+                            send_sum / max(1, send_cnt),
                             send_max,
-                            avg_wait,
-                            avg_kb,
+                            wait_ms_sum / max(1, tick_calls),
+                            (send_bytes / max(1, send_cnt)) / 1024.0,
                             static_skip_win,
                             total_drop,
                             last_sent_w_h[0],

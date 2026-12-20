@@ -169,7 +169,7 @@ class TestStreamingAndBackpressure(unittest.IsolatedAsyncioTestCase):
             keepalive_interval=0.25,
             enable_encryption=True,
         )
-        server = ScreenPeekServer(cfg, capturer_factory=_factory, debug_perf=True)
+        server = ScreenPeekServer(cfg, capturer_factory=_factory, require_auth=True, debug_perf=True)
         await server.start()
         try:
             base = f"http://127.0.0.1:{server.port}"

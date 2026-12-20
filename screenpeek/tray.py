@@ -231,6 +231,19 @@ class TrayManager:
             except Exception:
                 logger.debug("Tray notification unavailable", exc_info=True)
 
+    def notify_incoming_request(self, device_name: str, ip: str) -> None:
+        """Notify the user about an incoming screen-view connection request."""
+        icon = self._icon
+        if icon is not None:
+            try:
+                label = f"{device_name} ({ip})" if ip else device_name
+                icon.notify(  # type: ignore[attr-defined]
+                    f"Запрос на просмотр экрана от {label}",
+                    "ScreenPeak — входящее подключение",
+                )
+            except Exception:
+                logger.debug("Tray notification unavailable", exc_info=True)
+
     def _refresh_menu(self) -> None:
         icon = self._icon
         if icon is None or not _PYSTRAY_AVAILABLE:
