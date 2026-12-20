@@ -26,3 +26,6 @@ pyobjc-framework-CoreMedia>=10.0; sys_platform == "darwin"
 pyobjc-framework-libdispatch>=10.0; sys_platform == "darwin"
 pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
 pyobjc-framework-ScreenCaptureKit>=10.0; sys_platform == "darwin"
+
+# Local packaging (python build.py)
+pyinstaller>=6.0

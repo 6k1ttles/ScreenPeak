@@ -129,39 +129,51 @@ class TrayManager:
     def available(self) -> bool:
         return _PYSTRAY_AVAILABLE
 
+    @staticmethod
+    def _make_action(callback: Callable[[], None]) -> Callable[[object, object], None]:
+        """Return a 2-arg pystray MenuItem callback (pystray enforces 0 <= co_argcount <= 2)."""
+
+        def _action(_icon: object, _item: object) -> None:
+            callback()
+
+        return _action
+
+    def _make_peer_action(self, target_peer: PeerInfo) -> Callable[[object, object], None]:
+        """Return a 2-arg pystray MenuItem callback bound to ``target_peer``."""
+
+        def _action(_icon: object, _item: object) -> None:
+            self._on_connect_peer(target_peer)
+
+        return _action
+
     def _build_menu(self) -> object:
         assert Menu is not None and MenuItem is not None
         hotkey_label = format_hotkey_display(self._hotkey)
 
         peer_items: list[object] = [
-            MenuItem("This PC (Self-View)", lambda _icon, _item: self._on_connect_self()),
+            MenuItem("This PC (Self-View)", self._make_action(self._on_connect_self)),
         ]
         if self._peers:
             peer_items.append(Menu.SEPARATOR)
             for peer in self._peers:
                 label = f"{peer.device_name} ({peer.host}:{peer.port})"
-                peer_items.append(
-                    MenuItem(
-                        label,
-                        lambda _icon, _item, p=peer: self._on_connect_peer(p),
-                    )
-                )
+                peer_items.append(MenuItem(label, self._make_peer_action(peer)))
         else:
             peer_items.append(MenuItem("No LAN peers found yet", None, enabled=False))
 
         return Menu(
             MenuItem(
                 f"Show / Hide Viewer ({hotkey_label})",
-                lambda _icon, _item: self._on_toggle_viewer(),
+                self._make_action(self._on_toggle_viewer),
                 default=True,
             ),
             MenuItem("Connect to…", Menu(*peer_items)),
-            MenuItem("Pause / Resume", lambda _icon, _item: self._on_toggle_pause()),
+            MenuItem("Pause / Resume", self._make_action(self._on_toggle_pause)),
             Menu.SEPARATOR,
             MenuItem(self._status_text, None, enabled=False),
-            MenuItem("Settings…", lambda _icon, _item: self._on_open_settings()),
+            MenuItem("Settings…", self._make_action(self._on_open_settings)),
             Menu.SEPARATOR,
-            MenuItem("Quit ScreenPeek", lambda _icon, _item: self._on_quit()),
+            MenuItem("Quit ScreenPeek", self._make_action(self._on_quit)),
         )
 
     def _create_icon(self) -> object:

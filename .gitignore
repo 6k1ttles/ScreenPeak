@@ -17,6 +17,7 @@ build/
 dist/
 *.egg-info/
 *.spec
+!ScreenPeek.spec
 
 # Local config, secrets, keys & environment files
 config.json

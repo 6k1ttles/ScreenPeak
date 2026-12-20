@@ -137,6 +137,19 @@ tests/
 
 ---
 
+## Локальная сборка (`.app` / `.dmg` на macOS и `.exe` на Windows)
+
+Без ожидания GitHub Actions — одной командой из корня проекта:
+
+```bash
+python build.py
+```
+
+- **На macOS:** собирает `dist/ScreenPeek.app` через `ScreenPeek.spec` (с `LSUIElement=True`, `CFBundleIdentifier=com.6k1ttles.screenpeek`, `NSScreenCaptureUsageDescription`) и автоматически упаковывает его в `dist/ScreenPeek.dmg` через `hdiutil create` (флаг `--skip-dmg` отключает создание `.dmg`).
+- **На Windows:** собирает автономный `dist/ScreenPeek.exe` (`--onefile`, без консоли).
+
+---
+
 ## Юнит-тесты
 
 Запуск через встроенный `unittest`:
