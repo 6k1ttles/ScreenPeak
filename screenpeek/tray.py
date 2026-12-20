@@ -121,7 +121,7 @@ class TrayManager:
         self._on_quit = on_quit
 
         self._peers: list[PeerInfo] = []
-        self._status_text = f"Ready · port {server_port}"
+        self._status_text = f"Готово · порт {server_port}"
         self._available_update: str = ""
         self._icon: object | None = None
         self._thread: threading.Thread | None = None
@@ -152,7 +152,7 @@ class TrayManager:
         hotkey_label = format_hotkey_display(self._hotkey)
 
         peer_items: list[object] = [
-            MenuItem("This PC (Self-View)", self._make_action(self._on_connect_self)),
+            MenuItem("Этот экран (локально)", self._make_action(self._on_connect_self)),
         ]
         if self._peers:
             peer_items.append(Menu.SEPARATOR)
@@ -160,19 +160,19 @@ class TrayManager:
                 label = f"{peer.device_name} ({peer.host}:{peer.port})"
                 peer_items.append(MenuItem(label, self._make_peer_action(peer)))
         else:
-            peer_items.append(MenuItem("No LAN peers found yet", None, enabled=False))
+            peer_items.append(MenuItem("Устройства в сети не найдены", None, enabled=False))
 
         menu_items: list[object] = [
             MenuItem(
-                f"Show / Hide Viewer ({hotkey_label})",
+                f"Показать / скрыть окно ({hotkey_label})",
                 self._make_action(self._on_toggle_viewer),
                 default=True,
             ),
-            MenuItem("Connect to…", Menu(*peer_items)),
-            MenuItem("Pause / Resume", self._make_action(self._on_toggle_pause)),
+            MenuItem("Подключиться к…", Menu(*peer_items)),
+            MenuItem("Пауза / продолжить", self._make_action(self._on_toggle_pause)),
             Menu.SEPARATOR,
             MenuItem(self._status_text, None, enabled=False),
-            MenuItem("Settings…", self._make_action(self._on_open_settings)),
+            MenuItem("Настройки…", self._make_action(self._on_open_settings)),
         ]
         if self._available_update:
             menu_items.append(
@@ -184,7 +184,7 @@ class TrayManager:
         menu_items.extend(
             [
                 Menu.SEPARATOR,
-                MenuItem("Quit ScreenPeek", self._make_action(self._on_quit)),
+                MenuItem("Выйти из ScreenPeak", self._make_action(self._on_quit)),
             ]
         )
         return Menu(*menu_items)
@@ -193,9 +193,9 @@ class TrayManager:
         assert pystray is not None
         image = create_tray_icon_image(64, active=True)
         return pystray.Icon(
-            "ScreenPeek",
+            "ScreenPeak",
             image,
-            f"ScreenPeek — {self._status_text}",
+            f"ScreenPeak — {self._status_text}",
             menu=self._build_menu(),
         )
 
@@ -212,7 +212,7 @@ class TrayManager:
         icon = self._icon
         if icon is not None:
             try:
-                icon.title = f"ScreenPeek — {text}"  # type: ignore[attr-defined]
+                icon.title = f"ScreenPeak — {text}"  # type: ignore[attr-defined]
             except Exception:
                 pass
         self._refresh_menu()
@@ -225,8 +225,8 @@ class TrayManager:
         if icon is not None:
             try:
                 icon.notify(  # type: ignore[attr-defined]
-                    f"Вышла новая версия {version_label}. Откройте Settings, чтобы обновиться.",
-                    "ScreenPeek — доступно обновление",
+                    f"Вышла версия {version_label}. Нажмите на версию в окне или откройте «Настройки».",
+                    "ScreenPeak — доступно обновление",
                 )
             except Exception:
                 logger.debug("Tray notification unavailable", exc_info=True)

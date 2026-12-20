@@ -136,6 +136,43 @@ class TestUpdaterPure(unittest.TestCase):
         )
         self.assertEqual(_parse_hdiutil_mount_point(sample_plist), Path("/Volumes/ScreenPeek"))
 
+    def test_macos_update_script_resets_screen_capture_tcc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "ScreenPeek.app"
+            exe = app_dir / "Contents" / "MacOS" / "ScreenPeek"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"bin")
+            dmg = Path(tmp) / "ScreenPeek.dmg"
+            dmg.write_bytes(b"0" * (120 * 1024))
+            mount = Path(tmp) / "mnt"
+            (mount / "ScreenPeek.app").mkdir(parents=True)
+
+            plist_out = (
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+                b'<plist version="1.0"><dict><key>system-entities</key><array>'
+                b'<dict><key>mount-point</key><string>' + str(mount).encode("utf-8") + b'</string></dict>'
+                b'</array></dict></plist>'
+            )
+
+            from screenpeek.updater import _apply_macos_update
+
+            fake_proc = mock.Mock(returncode=0, stdout=plist_out, stderr=b"")
+            with mock.patch("screenpeek.updater.subprocess.run", return_value=fake_proc), mock.patch(
+                "screenpeek.updater.subprocess.Popen"
+            ) as popen_mock:
+                res = _apply_macos_update(dmg, executable_path=exe, bundle_id="com.6k1ttles.screenpeek")
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "restart")
+            cmd_args = popen_mock.call_args[0][0]
+            self.assertEqual(cmd_args[0], "sh")
+            self.assertIn('tccutil reset ScreenCapture "$4"', cmd_args[2])
+            self.assertIn('open -n "$1"', cmd_args[2])
+            self.assertEqual(cmd_args[7], "com.6k1ttles.screenpeek")
+            self.assertEqual(popen_mock.call_args.kwargs["start_new_session"], True)
+
 
 class TestUpdaterAsync(unittest.IsolatedAsyncioTestCase):
     async def test_check_latest_release_headers_semver_and_draft_filter(self) -> None:
@@ -185,7 +222,7 @@ class TestUpdaterAsync(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res.release.asset.name, "ScreenPeek.exe")
                 self.assertEqual(captured_headers.get("Accept"), "application/vnd.github+json")
                 self.assertEqual(captured_headers.get("Accept-Encoding"), "identity")
-                self.assertEqual(captured_headers.get("User-Agent"), "ScreenPeek/0.1.0")
+                self.assertEqual(captured_headers.get("User-Agent"), "ScreenPeak/0.1.0")
 
                 # 2. Draft / prerelease ignored
                 payload_box["body"] = {

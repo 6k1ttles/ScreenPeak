@@ -53,6 +53,11 @@ from .protocol import (
     decode_control_message,
     encode_control_message,
 )
+from .permissions import (
+    PermissionWatcher,
+    open_screen_recording_settings as _open_screen_recording_settings,
+    reset_and_request_screen_recording as _reset_and_request_screen_recording,
+)
 from .tray import set_macos_accessory_policy
 from .updater import (
     ReleaseInfo,
@@ -393,6 +398,8 @@ class ViewerCore:
         data["corner_radius"] = self._config.window_corner_radius
         data["opacity"] = self._config.viewer_opacity
         data["hud_pinned"] = self._config.hud_pinned
+        data["enable_encryption"] = self._config.enable_encryption
+        data["version"] = __version__
         data["peers"] = list(self._peers)
         return data
 
@@ -512,7 +519,7 @@ class ViewerCore:
             self._state.status = "connecting"
             self._state.target_host = host
             self._state.target_port = port
-            self._state.peer_name = "This PC (Self-View)" if is_self_view else f"{host}:{port}"
+            self._state.peer_name = "Этот экран (локально)" if is_self_view else f"{host}:{port}"
             self._state.is_self_view = is_self_view
             self._state.error_message = ""
             self._state.paused = False
@@ -563,7 +570,7 @@ class ViewerCore:
                             except ProtocolError as exc:
                                 with self._state_lock:
                                     self._state.status = "error"
-                                    self._state.error_message = f"Decrypt/protocol error: {exc}"
+                                    self._state.error_message = f"Ошибка расшифровки/протокола: {exc}"
                                 self._emit_state()
                                 continue
                             dec_ms = (time.perf_counter() - dec_start) * 1000.0
@@ -656,9 +663,9 @@ class ViewerCore:
             raise
         except aiohttp.WSServerHandshakeError as exc:
             err = (
-                "Authentication failed (check that both PCs share the same secret key)."
+                "Ошибка авторизации — проверьте общий секретный ключ на обоих устройствах."
                 if exc.status == 401
-                else f"Handshake failed (HTTP {exc.status})"
+                else f"Ошибка подключения (HTTP {exc.status})"
             )
             with self._state_lock:
                 self._state.status = "error"
@@ -668,7 +675,7 @@ class ViewerCore:
             if self._want_connected:
                 with self._state_lock:
                     self._state.status = "error"
-                    self._state.error_message = f"Connection failed: {exc}"
+                    self._state.error_message = f"Не удалось подключиться: {exc}"
                 self._emit_state()
         finally:
             if ping_task is not None:
@@ -809,16 +816,17 @@ class ViewerJsApi:
         self._manager.fit_aspect_ratio(int(frame_w), int(frame_h))
         return {"ok": True}
 
+    def get_permission_state(self) -> dict[str, Any]:
+        return self._manager.get_permission_state()
+
+    def check_screen_recording(self) -> dict[str, Any]:
+        return self._manager.check_screen_recording()
+
+    def reset_and_request_screen_recording(self) -> dict[str, Any]:
+        return self._manager.reset_and_request_screen_recording()
+
     def open_screen_recording_settings(self) -> dict[str, Any]:
-        if sys.platform == "darwin":
-            try:
-                subprocess.Popen(
-                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]
-                )
-                return {"ok": True}
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
-        return {"ok": False, "error": "macOS only"}
+        return self._manager.open_screen_recording_settings()
 
     def quit_app(self) -> dict[str, Any]:
         self._manager.request_quit()
@@ -878,10 +886,34 @@ class ViewerWindowManager:
             "error": "",
         }
         self._update_lock = threading.Lock()
+        self._perm_watcher = PermissionWatcher(on_change=self._on_permission_changed)
 
     @property
     def visible(self) -> bool:
         return self._visible
+
+    def _on_permission_changed(self, state: dict[str, Any]) -> None:
+        self.core._broadcast_ui_json({"type": "permission", "permission": state})
+
+    def get_permission_state(self) -> dict[str, Any]:
+        return self._perm_watcher.current_state
+
+    def check_screen_recording(self) -> dict[str, Any]:
+        return self._perm_watcher.check_once(force_emit=True)
+
+    def reset_and_request_screen_recording(self) -> dict[str, Any]:
+        res = _reset_and_request_screen_recording()
+        if res.get("granted"):
+            self._perm_watcher.check_once(force_emit=True)
+        else:
+            self._perm_watcher.start_action_polling(attempts=10, interval_sec=2.0)
+        return res
+
+    def open_screen_recording_settings(self) -> dict[str, Any]:
+        res = _open_screen_recording_settings()
+        if res.get("ok"):
+            self._perm_watcher.start_action_polling(attempts=10, interval_sec=2.0)
+        return res
 
     def get_config_for_ui(self) -> dict[str, Any]:
         data = self._config.to_dict(redact_secret=False)
@@ -890,6 +922,7 @@ class ViewerWindowManager:
         data["platform"] = sys.platform
         data["version"] = __version__
         data["update_state"] = self.get_update_state()
+        data["permission"] = self.get_permission_state()
         return data
 
     def get_update_state(self) -> dict[str, Any]:
@@ -916,6 +949,7 @@ class ViewerWindowManager:
                         html_url=str(rel.get("html_url") or ""),
                         asset=asset,
                     )
+        self.core._broadcast_ui_json({"type": "update", "update_state": payload})
 
     def check_for_updates(self) -> dict[str, Any]:
         result = check_latest_release_sync(current_version=__version__)
@@ -980,6 +1014,7 @@ class ViewerWindowManager:
                 logger.debug("viewer.show() error: %s", exc)
         was_visible = self._visible
         self._visible = True
+        self._perm_watcher.check_once(force_emit=True)
         if not was_visible and self._last_target is not None:
             host, port, is_self = self._last_target
             self.core.connect(host, port, is_self_view=is_self)
@@ -987,6 +1022,7 @@ class ViewerWindowManager:
     def hide(self) -> None:
         """Immediately hide window and close remote stream (0% traffic/CPU in idle)."""
         self._visible = False
+        self._perm_watcher.stop_polling()
         self.core.disconnect()
         win = self._viewer_window
         if win is not None:
@@ -1008,7 +1044,7 @@ class ViewerWindowManager:
         with self._settings_lock:
             if self._settings_window is None and self._webview_mod is not None:
                 self._settings_window = self._webview_mod.create_window(
-                    "ScreenPeek Settings",
+                    "ScreenPeak — Настройки",
                     url=self.core.settings_url(),
                     js_api=self._api,
                     width=460,
@@ -1073,6 +1109,7 @@ class ViewerWindowManager:
 
     def destroy_windows(self) -> None:
         self._quitting = True
+        self._perm_watcher.stop_polling()
         self.core.stop()
         for win in (self._settings_window, self._viewer_window):
             if win is not None:
@@ -1115,7 +1152,7 @@ class ViewerWindowManager:
             kwargs["x"] = self._config.viewer_x
             kwargs["y"] = self._config.viewer_y
 
-        self._viewer_window = webview.create_window("ScreenPeek", **kwargs)
+        self._viewer_window = webview.create_window("ScreenPeak", **kwargs)
         self._viewer_window.events.closing += self._on_viewer_closing
 
         self._visible = self._start_visible
@@ -1123,6 +1160,7 @@ class ViewerWindowManager:
         def _after_start() -> None:
             if sys.platform == "darwin":
                 set_macos_accessory_policy()
+            self._perm_watcher.start_initial_checks()
             if self._start_visible and self._initial_target is not None:
                 host, port, is_self = self._initial_target
                 self.core.connect(host, port, is_self_view=is_self)

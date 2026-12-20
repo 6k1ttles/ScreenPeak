@@ -530,7 +530,7 @@ def _apply_macos_update(
             "ok": True,
             "mode": "manual_dmg",
             "path": str(dmg_path),
-            "message": "Образ открыт — перетащите ScreenPeek.app в Applications.",
+            "message": "Образ открыт — перетащите ScreenPeak.app в «Программы» (Applications).",
         }
 
     mount_point: Path | None = None
@@ -559,6 +559,7 @@ def _apply_macos_update(
         script = (
             'sleep 1; '
             'rm -rf "$1" && ditto "$2" "$1" && hdiutil detach "$3" -quiet; '
+            'tccutil reset ScreenCapture "$4" >/dev/null 2>&1 || true; '
             'tccutil reset Accessibility "$4" >/dev/null 2>&1 || true; '
             'open -n "$1"'
         )

@@ -35,7 +35,7 @@
   const btnDoUpdate = $("btn-do-update");
 
   let myFingerprint = "";
-  let currentVersion = "0.1.1";
+  let currentVersion = "0.1.4";
   let checkingUpdate = false;
   let installingUpdate = false;
 
@@ -43,13 +43,16 @@
     return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
   }
 
-  function showToast(text, isErr = false) {
-    toast.textContent = text;
-    toast.className = isErr ? "toast err" : "toast";
+  function showToast(text, kind = "ok") {
+    toast.textContent = text || "Локальная сеть";
+    toast.className = text ? `toast ${kind}` : "toast";
     if (text) {
       setTimeout(() => {
-        if (toast.textContent === text) toast.textContent = "";
-      }, 3000);
+        if (toast.textContent === text) {
+          toast.textContent = "Локальная сеть";
+          toast.className = "toast";
+        }
+      }, 3200);
     }
   }
 
@@ -58,36 +61,6 @@
     valQuality.textContent = jpegQuality.value;
     valOpacity.textContent = `${Math.round(parseFloat(viewerOpacity.value) * 100)}%`;
     valRadius.textContent = `${cornerRadius.value}px`;
-  }
-
-  function populateConfig(cfg) {
-    myFingerprint = cfg.fingerprint || "";
-    fpBadge.textContent = `KEY ${myFingerprint || "--------"}`;
-    deviceName.value = cfg.device_name || "";
-    sharedSecret.value = cfg.shared_secret || "";
-    port.value = cfg.port || 47821;
-    enableEncryption.checked = Boolean(cfg.enable_encryption);
-    enableDiscovery.checked = Boolean(cfg.enable_discovery);
-    targetFps.value = cfg.target_fps || 30;
-    jpegQuality.value = cfg.jpeg_quality || 80;
-    scale.value = String(cfg.scale || 1);
-    selectedMonitor.value = cfg.selected_monitor || 0;
-    showCursor.checked = Boolean(cfg.show_cursor);
-    hotkey.value = cfg.hotkey || "";
-    viewerOpacity.value = cfg.viewer_opacity ?? 1;
-    cornerRadius.value = cfg.window_corner_radius ?? 14;
-    hudPinned.checked = cfg.hud_pinned !== false;
-    if (cfg.last_target && !connectHost.value) {
-      connectHost.value = cfg.last_target;
-    }
-    if (cfg.version) {
-      currentVersion = cfg.version;
-      versionLabel.textContent = `v${currentVersion}`;
-    }
-    if (cfg.update_state) {
-      applyUpdateState(cfg.update_state, false);
-    }
-    syncLabels();
   }
 
   function applyUpdateState(state, showFeedback) {
@@ -107,23 +80,47 @@
       updateAsset.textContent = rel.asset && rel.asset.name
         ? rel.asset.name
         : "Откроется страница релиза в браузере";
-      if (showFeedback) {
-        showToast(`Найдено обновление ${ver}`);
-      }
+      if (showFeedback) showToast(`Найдено обновление ${ver}`, "ok");
       return;
     }
 
     if (!showFeedback) return;
     if (!state.ok) {
-      showToast(state.error || "Ошибка проверки обновлений", true);
+      showToast(state.error || "Ошибка проверки обновлений", "err");
     } else {
-      showToast(`У вас актуальная версия v${currentVersion}`);
+      showToast(`У вас актуальная версия v${currentVersion}`, "ok");
     }
+  }
+
+  function populateConfig(cfg) {
+    myFingerprint = cfg.fingerprint || "";
+    fpBadge.textContent = `КЛЮЧ ${myFingerprint || "--------"}`;
+    deviceName.value = cfg.device_name || "";
+    sharedSecret.value = cfg.shared_secret || "";
+    port.value = cfg.port || 47821;
+    enableEncryption.checked = Boolean(cfg.enable_encryption);
+    enableDiscovery.checked = Boolean(cfg.enable_discovery);
+    targetFps.value = cfg.target_fps || 30;
+    jpegQuality.value = cfg.jpeg_quality || 80;
+    scale.value = String(cfg.scale || 1);
+    selectedMonitor.value = cfg.selected_monitor || 0;
+    showCursor.checked = Boolean(cfg.show_cursor);
+    hotkey.value = cfg.hotkey || "";
+    viewerOpacity.value = cfg.viewer_opacity ?? 1;
+    cornerRadius.value = cfg.window_corner_radius ?? 14;
+    hudPinned.checked = cfg.hud_pinned !== false;
+    if (cfg.last_target && !connectHost.value) connectHost.value = cfg.last_target;
+    if (cfg.version) {
+      currentVersion = cfg.version;
+      versionLabel.textContent = `v${currentVersion}`;
+    }
+    if (cfg.update_state) applyUpdateState(cfg.update_state, false);
+    syncLabels();
   }
 
   function renderPeers(peers) {
     if (!Array.isArray(peers) || peers.length === 0) {
-      peersBox.textContent = "No LAN peers discovered yet.";
+      peersBox.textContent = "Устройства в сети пока не найдены.";
       return;
     }
     peersBox.innerHTML = "";
@@ -140,7 +137,7 @@
         const match = myFingerprint && p.fingerprint === myFingerprint;
         const keySpan = document.createElement("span");
         keySpan.className = match ? "match-ok" : "match-warn";
-        keySpan.textContent = match ? "key ✓" : "key mismatch";
+        keySpan.textContent = match ? "ключ ✓" : "ключ !";
         meta.appendChild(keySpan);
       }
       info.appendChild(title);
@@ -149,7 +146,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn-sm btn-accent";
-      btn.textContent = "Connect";
+      btn.textContent = "Подключить";
       btn.addEventListener("click", () => {
         const a = api();
         if (a) a.connect_target(p.host, p.port, false);
@@ -176,17 +173,17 @@
   $("btn-toggle-secret").addEventListener("click", (e) => {
     const show = sharedSecret.type === "password";
     sharedSecret.type = show ? "text" : "password";
-    e.currentTarget.textContent = show ? "Hide" : "Show";
+    e.currentTarget.textContent = show ? "Скрыть" : "Показать";
   });
 
   $("btn-copy-secret").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(sharedSecret.value);
-      showToast("Secret copied");
+      showToast("Ключ скопирован", "ok");
     } catch (_) {
       sharedSecret.select();
       document.execCommand("copy");
-      showToast("Secret copied");
+      showToast("Ключ скопирован", "ok");
     }
   });
 
@@ -197,8 +194,8 @@
       if (res && res.shared_secret) {
         sharedSecret.value = res.shared_secret;
         sharedSecret.type = "text";
-        $("btn-toggle-secret").textContent = "Hide";
-        showToast("Generated new secret (Save to apply)");
+        $("btn-toggle-secret").textContent = "Скрыть";
+        showToast("Новый ключ создан — нажмите «Сохранить»", "ok");
       }
     });
   });
@@ -244,9 +241,9 @@
     a.save_config(patch).then((res) => {
       if (res && res.ok) {
         populateConfig(res.config);
-        showToast("Saved & applied");
+        showToast("Сохранено и применено", "ok");
       } else {
-        showToast((res && res.error) || "Save failed", true);
+        showToast((res && res.error) || "Не удалось сохранить", "err");
       }
     });
   });
@@ -261,10 +258,10 @@
     if (!a || checkingUpdate || installingUpdate) return;
     checkingUpdate = true;
     btnVersion.disabled = true;
-    showToast("Проверка обновлений…");
+    showToast("Проверка обновлений…", "ok");
     a.check_for_updates()
       .then((res) => applyUpdateState(res, true))
-      .catch((err) => showToast(`Ошибка проверки: ${err}`, true))
+      .catch((err) => showToast(`Ошибка проверки: ${err}`, "err"))
       .finally(() => {
         checkingUpdate = false;
         btnVersion.disabled = false;
@@ -281,22 +278,22 @@
       .then((res) => {
         if (res && res.ok) {
           if (res.mode === "restart") {
-            showToast("Установка… приложение перезапустится");
+            showToast("Установка… приложение перезапустится", "ok");
           } else {
-            showToast(res.message || "Готово");
+            showToast(res.message || "Готово", "ok");
             installingUpdate = false;
             btnDoUpdate.disabled = false;
             btnDoUpdate.textContent = "Обновить";
           }
         } else {
-          showToast((res && res.error) || "Ошибка обновления", true);
+          showToast((res && res.error) || "Ошибка обновления", "err");
           installingUpdate = false;
           btnDoUpdate.disabled = false;
           btnDoUpdate.textContent = "Обновить";
         }
       })
       .catch((err) => {
-        showToast(`Ошибка обновления: ${err}`, true);
+        showToast(`Ошибка обновления: ${err}`, "err");
         installingUpdate = false;
         btnDoUpdate.disabled = false;
         btnDoUpdate.textContent = "Обновить";

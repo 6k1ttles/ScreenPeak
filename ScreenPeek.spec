@@ -173,8 +173,8 @@ if IS_MAC:
             "CFBundleIdentifier": "com.6k1ttles.screenpeek",
             "CFBundleName": "ScreenPeek",
             "CFBundleDisplayName": "ScreenPeek",
-            "CFBundleShortVersionString": "0.1.1",
-            "CFBundleVersion": "0.1.1",
+            "CFBundleShortVersionString": "0.1.4",
+            "CFBundleVersion": "0.1.4",
             "NSHighResolutionCapable": True,
             "NSScreenCaptureUsageDescription": (
                 "ScreenPeek requires screen recording permission to stream your display."

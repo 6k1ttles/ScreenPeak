@@ -10,12 +10,32 @@
   const overlay = document.getElementById("overlay");
   const overlayTitle = document.getElementById("overlay-title");
   const overlayMessage = document.getElementById("overlay-message");
+
+  const permBanner = document.getElementById("perm-banner");
+  const permDevNote = document.getElementById("perm-dev-note");
+  const btnPermReset = document.getElementById("btn-perm-reset");
+  const btnPermOpen = document.getElementById("btn-perm-open");
+
+  const updateBanner = document.getElementById("update-banner");
+  const updateTitle = document.getElementById("update-title");
+  const updateAsset = document.getElementById("update-asset");
+  const btnDoUpdate = document.getElementById("btn-do-update");
+
+  const errorBanner = document.getElementById("error-banner");
+  const errorText = document.getElementById("error-text");
+
+  const peerSection = document.getElementById("peer-section");
   const peerListEl = document.getElementById("peer-list");
   const quickForm = document.getElementById("quick-connect-form");
   const manualTargetInput = document.getElementById("manual-target");
   const btnSelfView = document.getElementById("btn-self-view");
   const btnOverlaySettings = document.getElementById("btn-overlay-settings");
-  const btnMacosPerm = document.getElementById("btn-macos-perm");
+
+  const footerStatus = document.getElementById("footer-status");
+  const viewerToast = document.getElementById("viewer-toast");
+  const btnVersion = document.getElementById("btn-version");
+  const versionLabel = document.getElementById("version-label");
+  const updateIndicator = document.getElementById("update-indicator");
 
   const statusDot = document.getElementById("status-dot");
   const peerNameEl = document.getElementById("peer-name");
@@ -43,6 +63,14 @@
   const hintExtra = document.getElementById("hint-extra");
   const resizeGrip = document.getElementById("resize-grip");
 
+  const STATUS_TITLES = {
+    disconnected: "Отключено",
+    connecting: "Подключение",
+    connected: "Подключено",
+    paused: "Пауза",
+    error: "Ошибка",
+  };
+
   let currentState = null;
   let peers = [];
   let hasFrame = false;
@@ -53,13 +81,26 @@
   let hudPinned = true;
   let cachedCssW = 1;
   let cachedCssH = 1;
+  let currentVersion = "0.1.4";
+  let checkingUpdate = false;
+  let installingUpdate = false;
 
-  // Client-side drop-oldest backpressure while createImageBitmap decodes.
+  // Клиентский backpressure (drop-oldest), пока createImageBitmap декодирует кадр.
   let decoding = false;
   let pendingBlob = null;
 
   function api() {
     return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+  }
+
+  function showToast(text, isErr = false) {
+    viewerToast.textContent = text || "";
+    viewerToast.className = isErr ? "viewer-toast err" : "viewer-toast";
+    if (text) {
+      setTimeout(() => {
+        if (viewerToast.textContent === text) viewerToast.textContent = "";
+      }, 3200);
+    }
   }
 
   function updateCachedCanvasSize() {
@@ -96,11 +137,8 @@
     ctx.fillStyle = "#05080f";
     ctx.fillRect(0, 0, cw, ch);
 
-    if (bw <= 0 || bh <= 0) {
-      return;
-    }
+    if (bw <= 0 || bh <= 0) return;
 
-    // Preserve exact aspect ratio (contain) for crisp, undistorted text.
     const scale = Math.min(cw / bw, ch / bh);
     const dw = Math.round(bw * scale);
     const dh = Math.round(bh * scale);
@@ -117,7 +155,6 @@
 
   function scheduleDecode(jpegBlob) {
     if (decoding) {
-      // Drop any previously queued stale frame; keep only the freshest one.
       pendingBlob = jpegBlob;
       return;
     }
@@ -127,14 +164,10 @@
         try {
           drawBitmap(bitmap);
         } finally {
-          if (typeof bitmap.close === "function") {
-            bitmap.close();
-          }
+          if (typeof bitmap.close === "function") bitmap.close();
         }
       })
-      .catch(() => {
-        // Ignore transient decode errors on partial/dropped packets.
-      })
+      .catch(() => {})
       .finally(() => {
         decoding = false;
         if (pendingBlob) {
@@ -145,22 +178,74 @@
       });
   }
 
+  function applyPermissionState(perm) {
+    if (!perm) return;
+    const needsPerm = Boolean(perm.is_macos && !perm.granted);
+    permBanner.classList.toggle("hidden", !needsPerm);
+    permDevNote.classList.toggle("hidden", !(needsPerm && !perm.is_app_bundle));
+  }
+
+  function applyUpdateState(state, showFeedback) {
+    if (!state) return;
+    if (state.current_version) {
+      currentVersion = state.current_version;
+      versionLabel.textContent = `v${currentVersion}`;
+    }
+    const available = Boolean(state.ok && state.update_available && state.release);
+    updateIndicator.classList.toggle("hidden", !available);
+    updateBanner.classList.toggle("hidden", !available);
+
+    if (available) {
+      const rel = state.release;
+      const ver = rel.display_version || rel.tag_name || "";
+      updateTitle.textContent = `Доступна версия ${ver}`;
+      updateAsset.textContent = rel.asset && rel.asset.name
+        ? rel.asset.name
+        : "Откроется страница релиза в браузере";
+      if (showFeedback) showToast(`Найдено обновление ${ver}`);
+      return;
+    }
+
+    if (!showFeedback) return;
+    if (!state.ok) {
+      showToast(state.error || "Ошибка проверки обновлений", true);
+    } else {
+      showToast(`У вас актуальная версия v${currentVersion}`);
+    }
+  }
+
   function renderPeers() {
     peerListEl.innerHTML = "";
+    peerSection.classList.toggle("hidden", peers.length === 0);
     const myFp = currentState ? currentState.fingerprint : "";
     for (const peer of peers) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "peer-chip";
-      const match = myFp && peer.fingerprint && peer.fingerprint === myFp;
-      const fpBadge = peer.fingerprint ? (match ? " · key ✓" : " · key !") : "";
-      const left = document.createElement("span");
-      left.textContent = peer.device_name || peer.host;
-      const right = document.createElement("span");
-      right.className = "peer-chip-meta";
-      right.textContent = `${peer.host}:${peer.port}${fpBadge}`;
-      btn.appendChild(left);
-      btn.appendChild(right);
+
+      const name = document.createElement("span");
+      name.className = "peer-chip-name";
+      name.textContent = peer.device_name || peer.host;
+
+      const badges = document.createElement("span");
+      badges.className = "peer-chip-badges";
+
+      const addr = document.createElement("span");
+      addr.className = "peer-addr";
+      addr.textContent = `${peer.host}:${peer.port}`;
+      badges.appendChild(addr);
+
+      if (peer.fingerprint) {
+        const match = myFp && peer.fingerprint === myFp;
+        const keyBadge = document.createElement("span");
+        keyBadge.className = match ? "peer-key peer-key-ok" : "peer-key peer-key-warn";
+        keyBadge.textContent = match ? "✓" : "!";
+        keyBadge.title = match ? "Ключи совпадают" : "Ключ не совпадает";
+        badges.appendChild(keyBadge);
+      }
+
+      btn.appendChild(name);
+      btn.appendChild(badges);
       btn.addEventListener("click", () => {
         const a = api();
         if (a) a.connect_target(peer.host, peer.port, false);
@@ -181,7 +266,7 @@
       for (const mon of monitors) {
         const opt = document.createElement("option");
         opt.value = String(mon.index);
-        opt.textContent = mon.name || `Display ${mon.index + 1}`;
+        opt.textContent = mon.name || `Экран ${mon.index + 1}`;
         monitorSelect.appendChild(opt);
       }
     }
@@ -200,6 +285,10 @@
     if (typeof state.hud_pinned === "boolean") {
       hudPinned = state.hud_pinned;
     }
+    if (state.version) {
+      currentVersion = state.version;
+      versionLabel.textContent = `v${currentVersion}`;
+    }
     if (Array.isArray(state.peers)) {
       peers = state.peers;
       renderPeers();
@@ -212,9 +301,9 @@
     else if (st === "paused") statusDot.classList.add("dot-paused");
     else if (st === "error") statusDot.classList.add("dot-error");
     else statusDot.classList.add("dot-idle");
-    statusDot.title = st;
+    statusDot.title = STATUS_TITLES[st] || st;
 
-    peerNameEl.textContent = state.peer_name || "ScreenPeek";
+    peerNameEl.textContent = state.peer_name || "ScreenPeak";
     encBadge.classList.toggle("hidden", !state.encrypted);
     staticBadge.classList.toggle("hidden", !(st === "connected" && state.is_static));
 
@@ -223,11 +312,10 @@
     const encLabel = state.encode_ms > 0 ? `ENC ${Number(state.encode_ms).toFixed(1)} ms` : "ENC --";
     const backendLabel = shortBackendLabel(state.capture_backend);
 
-    metricFps.textContent = fpsLabel;
-    metricPing.textContent = pingLabel;
+    metricFps.textContent = st === "connected" ? `${Number(state.fps || 0).toFixed(0)} к/с` : "-- к/с";
+    metricPing.textContent = state.ping_ms > 0 ? `${Number(state.ping_ms).toFixed(1)} мс` : "-- мс";
     metricEnc.textContent = state.encode_ms > 0 ? `enc ${Number(state.encode_ms).toFixed(1)}` : "enc --";
-    metricRes.textContent =
-      state.width && state.height ? `${state.width}×${state.height}` : "--";
+    metricRes.textContent = state.width && state.height ? `${state.width}×${state.height}` : "--";
 
     pillFps.textContent = fpsLabel;
     pillPing.textContent = pingLabel;
@@ -245,41 +333,48 @@
     renderMonitors(state.monitors || [], state.monitor_idx || 0);
 
     if (state.hotkey_display) {
-      hintHotkey.textContent = `${state.hotkey_display} · Esc hide`;
+      hintHotkey.textContent = `${state.hotkey_display} · Esc — скрыть`;
     }
     const extras = [];
-    if (state.capture_backend && state.capture_backend !== "idle") extras.push(state.capture_backend);
+    if (state.capture_backend && state.capture_backend !== "idle") extras.push(shortBackendLabel(state.capture_backend));
     if (state.encoder_backend) extras.push(state.encoder_backend);
-    if (state.bitrate_mbps > 0) extras.push(`${Number(state.bitrate_mbps).toFixed(2)} Mbps`);
-    if (state.dropped_frames > 0) extras.push(`drop ${state.dropped_frames}`);
+    if (state.bitrate_mbps > 0) extras.push(`${Number(state.bitrate_mbps).toFixed(2)} Мбит/с`);
+    if (state.dropped_frames > 0) extras.push(`сброс ${state.dropped_frames}`);
     hintExtra.textContent = extras.join(" · ");
 
+    footerStatus.textContent = state.enable_encryption === false
+      ? "Локальная сеть · без шифрования"
+      : "Локальная сеть · AES-256-GCM";
+
     const showOverlay = st === "disconnected" || st === "connecting" || st === "error";
-    if (st === "disconnected") {
-      hasFrame = false;
-    }
+    if (st === "disconnected") hasFrame = false;
     overlay.classList.toggle("visible", showOverlay || (!hasFrame && st !== "paused"));
     card.classList.toggle("force-hud", st === "paused" || st === "error");
 
-    const errText = state.error_message || "";
-    const isPermErr = errText.toLowerCase().includes("screen recording permission");
-    btnMacosPerm.classList.toggle("hidden", !isPermErr);
+    const errMsg = String(state.error_message || "").trim();
+    const isPermErr = errMsg.toLowerCase().includes("запись экрана") || errMsg.toLowerCase().includes("screen recording");
+    if (isPermErr) {
+      permBanner.classList.remove("hidden");
+    }
+
+    const showErrBanner = Boolean(errMsg && !isPermErr);
+    errorBanner.classList.toggle("hidden", !showErrBanner);
+    errorText.textContent = showErrBanner ? errMsg : "";
 
     if (st === "connecting") {
-      overlayTitle.textContent = "Connecting…";
+      overlayTitle.textContent = "Подключение…";
       overlayMessage.textContent = state.peer_name || `${state.target_host}:${state.target_port}`;
     } else if (st === "error") {
-      overlayTitle.textContent = "Stream Error";
-      overlayMessage.textContent = errText || "Could not connect to peer.";
+      overlayTitle.textContent = "Ошибка потока";
+      overlayMessage.textContent = isPermErr ? "Выдайте разрешение и повторите подключение." : "Проверьте адрес, порт и секретный ключ.";
     } else if (st === "connected" && !hasFrame) {
-      overlayTitle.textContent = "Waiting for frame…";
-      overlayMessage.textContent = errText || "Stream negotiated. Waiting for first display frame.";
+      overlayTitle.textContent = "Ожидание кадра…";
+      overlayMessage.textContent = "Соединение установлено. Ожидаем первый кадр с экрана.";
     } else {
-      overlayTitle.textContent = "ScreenPeek";
-      overlayMessage.textContent =
-        peers.length > 0
-          ? "Select a peer on your LAN or start Self-View."
-          : "Waiting for LAN peers (_screenpeek._tcp.local.) or enter host:port.";
+      overlayTitle.textContent = "ScreenPeak";
+      overlayMessage.textContent = peers.length > 0
+        ? "Выберите устройство в сети или введите IP вручную"
+        : "Поиск устройств в сети… или введите IP:порт вручную";
     }
   }
 
@@ -302,17 +397,19 @@
           } else if (msg.type === "peers" && Array.isArray(msg.peers)) {
             peers = msg.peers;
             renderPeers();
+          } else if (msg.type === "permission" && msg.permission) {
+            applyPermissionState(msg.permission);
+          } else if (msg.type === "update" && msg.update_state) {
+            applyUpdateState(msg.update_state, false);
           }
         } catch (_) {}
         return;
       }
 
-      // Binary frame: 12-byte local header + raw JPEG bytes
       const buf = evt.data;
       if (buf && buf.byteLength > 12) {
         const jpegSlice = new Uint8Array(buf, 12);
-        const blob = new Blob([jpegSlice], { type: "image/jpeg" });
-        scheduleDecode(blob);
+        scheduleDecode(new Blob([jpegSlice], { type: "image/jpeg" }));
       }
     };
 
@@ -332,7 +429,23 @@
     localWs = ws;
   }
 
-  // Controls
+  function togglePinHud() {
+    hudPinned = !hudPinned;
+    statsPill.classList.toggle("is-pinned", hudPinned);
+    btnPin.classList.toggle("is-active", hudPinned);
+    btnPin.setAttribute("aria-pressed", String(hudPinned));
+    const a = api();
+    if (a) a.set_hud_pinned(hudPinned);
+  }
+
+  function recheckPermissionOnce() {
+    const a = api();
+    if (a && typeof a.check_screen_recording === "function") {
+      a.check_screen_recording().then(applyPermissionState).catch(() => {});
+    }
+  }
+
+  // Действия UI
   btnClose.addEventListener("click", () => {
     const a = api();
     if (a) a.hide_viewer();
@@ -342,6 +455,9 @@
     const a = api();
     if (a) a.toggle_pause();
   });
+
+  btnPin.addEventListener("click", togglePinHud);
+  btnPillPin.addEventListener("click", togglePinHud);
 
   btnSettings.addEventListener("click", () => {
     const a = api();
@@ -358,18 +474,6 @@
     if (a) a.connect_self();
   });
 
-  function togglePinHud() {
-    hudPinned = !hudPinned;
-    statsPill.classList.toggle("is-pinned", hudPinned);
-    btnPin.classList.toggle("is-active", hudPinned);
-    btnPin.setAttribute("aria-pressed", String(hudPinned));
-    const a = api();
-    if (a) a.set_hud_pinned(hudPinned);
-  }
-
-  btnPin.addEventListener("click", togglePinHud);
-  btnPillPin.addEventListener("click", togglePinHud);
-
   btnFit.addEventListener("click", () => {
     const a = api();
     if (a && lastFrameWidth > 0 && lastFrameHeight > 0) {
@@ -377,9 +481,74 @@
     }
   });
 
-  btnMacosPerm.addEventListener("click", () => {
+  btnPermReset.addEventListener("click", () => {
     const a = api();
-    if (a) a.open_screen_recording_settings();
+    if (!a) return;
+    btnPermReset.disabled = true;
+    a.reset_and_request_screen_recording()
+      .then((res) => {
+        if (res && !res.ok) showToast(res.error || "Ошибка запроса доступа", true);
+        else showToast("Запрос разрешения отправлен");
+      })
+      .catch((err) => showToast(`Ошибка: ${err}`, true))
+      .finally(() => { btnPermReset.disabled = false; });
+  });
+
+  btnPermOpen.addEventListener("click", () => {
+    const a = api();
+    if (!a) return;
+    a.open_screen_recording_settings()
+      .then((res) => {
+        if (res && !res.ok) showToast(res.error || "Не удалось открыть настройки", true);
+      })
+      .catch((err) => showToast(`Ошибка: ${err}`, true));
+  });
+
+  btnVersion.addEventListener("click", () => {
+    const a = api();
+    if (!a || checkingUpdate || installingUpdate) return;
+    checkingUpdate = true;
+    btnVersion.disabled = true;
+    showToast("Проверка обновлений…");
+    a.check_for_updates()
+      .then((res) => applyUpdateState(res, true))
+      .catch((err) => showToast(`Ошибка проверки: ${err}`, true))
+      .finally(() => {
+        checkingUpdate = false;
+        btnVersion.disabled = false;
+      });
+  });
+
+  btnDoUpdate.addEventListener("click", () => {
+    const a = api();
+    if (!a || installingUpdate) return;
+    installingUpdate = true;
+    btnDoUpdate.disabled = true;
+    btnDoUpdate.textContent = "Загрузка…";
+    a.install_update()
+      .then((res) => {
+        if (res && res.ok) {
+          if (res.mode === "restart") {
+            showToast("Установка… приложение перезапустится");
+          } else {
+            showToast(res.message || "Готово");
+            installingUpdate = false;
+            btnDoUpdate.disabled = false;
+            btnDoUpdate.textContent = "Обновить";
+          }
+        } else {
+          showToast((res && res.error) || "Ошибка обновления", true);
+          installingUpdate = false;
+          btnDoUpdate.disabled = false;
+          btnDoUpdate.textContent = "Обновить";
+        }
+      })
+      .catch((err) => {
+        showToast(`Ошибка обновления: ${err}`, true);
+        installingUpdate = false;
+        btnDoUpdate.disabled = false;
+        btnDoUpdate.textContent = "Обновить";
+      });
   });
 
   monitorSelect.addEventListener("change", () => {
@@ -402,12 +571,10 @@
     if (a) a.connect_target(host, port, host === "127.0.0.1" || host === "localhost");
   });
 
-  // Keyboard shortcuts when viewer is focused
+  // Горячие клавиши при фокусе на окне
   window.addEventListener("keydown", (e) => {
     if (document.activeElement && document.activeElement.tagName === "INPUT") {
-      if (e.key === "Escape") {
-        document.activeElement.blur();
-      }
+      if (e.key === "Escape") document.activeElement.blur();
       return;
     }
     if (e.key === "Escape") {
@@ -421,7 +588,13 @@
     }
   });
 
-  // Manual resize grip for frameless windows across OSes
+  // Перепроверка разрешения 1 раз при возврате фокуса или видимости окна
+  window.addEventListener("focus", recheckPermissionOnce);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) recheckPermissionOnce();
+  });
+
+  // Ручное изменение размера безрамочного окна
   let resizing = false;
   let resizeStartX = 0;
   let resizeStartY = 0;
@@ -460,14 +633,17 @@
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(() => updateCachedCanvasSize()).observe(canvas);
   }
-  window.addEventListener("resize", () => {
-    updateCachedCanvasSize();
-  });
+  window.addEventListener("resize", () => updateCachedCanvasSize());
 
   window.addEventListener("pywebviewready", () => {
     const a = api();
-    if (a) {
-      a.get_state().then(applyState).catch(() => {});
+    if (!a) return;
+    a.get_state().then(applyState).catch(() => {});
+    if (typeof a.get_permission_state === "function") {
+      a.get_permission_state().then(applyPermissionState).catch(() => {});
+    }
+    if (typeof a.get_update_state === "function") {
+      a.get_update_state().then((st) => applyUpdateState(st, false)).catch(() => {});
     }
   });
 

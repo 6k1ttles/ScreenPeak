@@ -207,7 +207,7 @@ class ScreenPeekApp:
         if self._tray is not None:
             self._tray.update_peers(peers)
             port = self._server.port if self._server else self._config.port
-            self._tray.update_status(f"{len(peers)} peer(s) · port {port}")
+            self._tray.update_status(f"Устройств: {len(peers)} · порт {port}")
         if self._viewer is not None:
             self._viewer.update_peers(peers)
 
@@ -263,7 +263,7 @@ class ScreenPeekApp:
         if self._viewer is not None:
             self._viewer.open_settings()
 
-    def _schedule_startup_update_check(self, delay_sec: float = 5.0) -> None:
+    def _schedule_startup_update_check(self, delay_sec: float = 4.0) -> None:
         """Run one quiet update check shortly after launch and notify via tray if newer."""
 
         def _worker() -> None:

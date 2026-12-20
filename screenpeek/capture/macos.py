@@ -13,6 +13,7 @@ import threading
 from typing import Any
 
 from ..protocol import now_us
+from ..permissions import check_screen_recording_permission
 from .base import (
     CapturedFrame,
     MonitorInfo,
@@ -85,25 +86,14 @@ def _is_permission_error(error: Any) -> bool:
 def _permission_help_message(detail: str = "") -> str:
     suffix = f" ({detail})" if detail else ""
     return (
-        "Screen Recording permission is required on macOS"
-        f"{suffix}. Open System Settings → Privacy & Security → Screen Recording, "
-        "enable ScreenPeek (or your Terminal / Python app), then restart ScreenPeek."
+        "Нужна запись экрана в macOS"
+        f"{suffix}. Откройте баннер разрешения в ScreenPeak, чтобы сбросить старую запись и запросить доступ заново."
     )
 
 
 def _check_macos_screen_recording_permission() -> bool | None:
     """Best-effort non-capturing preflight check via CGPreflightScreenCaptureAccess."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        import Quartz  # type: ignore[import-not-found]
-
-        preflight = getattr(Quartz, "CGPreflightScreenCaptureAccess", None)
-        if callable(preflight):
-            return bool(preflight())
-    except Exception:
-        return None
-    return None
+    return check_screen_recording_permission()
 
 
 def _wait_for_event(done: threading.Event, timeout: float = 5.0) -> bool:
