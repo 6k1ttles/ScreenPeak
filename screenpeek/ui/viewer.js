@@ -11,9 +11,10 @@
   const overlayTitle = document.getElementById("overlay-title");
   const overlayMessage = document.getElementById("overlay-message");
 
-  const tabScreen = document.getElementById("tab-screen");
-  const tabDevices = document.getElementById("tab-devices");
-  const tabDevicesCount = document.getElementById("tab-devices-count");
+  const btnOpenDevices = document.getElementById("btn-open-devices");
+  const btnDevicesBack = document.getElementById("btn-devices-back");
+  const devicesCount = document.getElementById("devices-count");
+  const btnOverlayClose = document.getElementById("btn-overlay-close");
   const paneScreen = document.getElementById("pane-screen");
   const paneDevices = document.getElementById("pane-devices");
 
@@ -33,6 +34,8 @@
   const updateAsset = document.getElementById("update-asset");
   const btnDoUpdate = document.getElementById("btn-do-update");
 
+  const endedBanner = document.getElementById("ended-banner");
+  const endedText = document.getElementById("ended-text");
   const errorBanner = document.getElementById("error-banner");
   const errorText = document.getElementById("error-text");
 
@@ -81,6 +84,7 @@
     awaiting_approval: "Ожидание подтверждения",
     connected: "Подключено",
     paused: "Пауза",
+    ended: "Сессия завершена",
     error: "Ошибка",
   };
 
@@ -96,12 +100,13 @@
   let hudPinned = true;
   let cachedCssW = 1;
   let cachedCssH = 1;
-  let currentVersion = "0.1.6";
+  let currentVersion = "0.1.7";
   let checkingUpdate = false;
   let installingUpdate = false;
 
   let decoding = false;
   let pendingBlob = null;
+  let renderSessionId = 0;
 
   function api() {
     return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
@@ -129,16 +134,52 @@
   function switchTab(tab) {
     activeTab = tab;
     const isScreen = tab === "screen";
-    tabScreen.classList.toggle("is-active", isScreen);
-    tabScreen.setAttribute("aria-selected", String(isScreen));
-    tabDevices.classList.toggle("is-active", !isScreen);
-    tabDevices.setAttribute("aria-selected", String(!isScreen));
     paneScreen.classList.toggle("hidden", !isScreen);
     paneDevices.classList.toggle("hidden", isScreen);
   }
 
-  tabScreen.addEventListener("click", () => switchTab("screen"));
-  tabDevices.addEventListener("click", () => switchTab("devices"));
+  btnOpenDevices.addEventListener("click", () => switchTab("devices"));
+  btnDevicesBack.addEventListener("click", () => switchTab("screen"));
+  btnOverlayClose.addEventListener("click", () => {
+    const a = api();
+    if (a) a.hide_viewer();
+  });
+
+  function validateBlockMinutes(rawValue) {
+    const parsed = Number(rawValue);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 43200 || Math.floor(parsed) !== parsed) {
+      showToast("Введите целое число от 1 до 43200 мин.", true);
+      return null;
+    }
+    return parsed;
+  }
+
+  function clearFrame() {
+    renderSessionId += 1;
+    pendingBlob = null;
+    hasFrame = false;
+    lastFrameWidth = 0;
+    lastFrameHeight = 0;
+    resizeCanvasBuffer();
+    ctx.fillStyle = "#05080f";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    metricFps.textContent = "-- к/с";
+    metricPing.textContent = "-- мс";
+    metricEnc.textContent = "enc --";
+    metricRes.textContent = "--";
+    pillFps.textContent = "-- fps";
+    pillPing.textContent = "-- ms";
+    pillEnc.textContent = "ENC --";
+    pillBackend.textContent = "--";
+    pillBackend.classList.remove("is-fallback");
+    encBadge.classList.add("hidden");
+    staticBadge.classList.add("hidden");
+    monitorSelect.classList.add("hidden");
+    monitorSelect.innerHTML = "";
+    hintExtra.textContent = "";
+    statsPill.classList.add("hidden");
+  }
 
   function updateCachedCanvasSize() {
     const rect = canvas.getBoundingClientRect();
@@ -195,10 +236,13 @@
       return;
     }
     decoding = true;
+    const mySid = renderSessionId;
     createImageBitmap(jpegBlob)
       .then((bitmap) => {
         try {
-          drawBitmap(bitmap);
+          if (mySid === renderSessionId) {
+            drawBitmap(bitmap);
+          }
         } finally {
           if (typeof bitmap.close === "function") bitmap.close();
         }
@@ -206,10 +250,12 @@
       .catch(() => {})
       .finally(() => {
         decoding = false;
-        if (pendingBlob) {
+        if (pendingBlob && mySid === renderSessionId) {
           const next = pendingBlob;
           pendingBlob = null;
           scheduleDecode(next);
+        } else {
+          pendingBlob = null;
         }
       });
   }
@@ -300,31 +346,41 @@
 
     const blockGroup = document.createElement("div");
     blockGroup.className = "req-block-group";
+    const blockLabel = document.createElement("span");
+    blockLabel.className = "block-label";
+    blockLabel.textContent = "Блокировка на:";
     const blockMins = document.createElement("input");
     blockMins.type = "number";
     blockMins.min = "1";
     blockMins.max = "43200";
+    blockMins.step = "1";
     blockMins.value = "60";
     blockMins.className = "mini-num";
-    blockMins.title = "Блокировать на (минут)";
+    blockMins.title = "Длительность блокировки в минутах (1–43200)";
+    const blockUnit = document.createElement("span");
+    blockUnit.className = "block-unit";
+    blockUnit.textContent = "мин.";
     const btnBlock = document.createElement("button");
     btnBlock.type = "button";
     btnBlock.className = "btn btn-danger btn-compact";
-    btnBlock.textContent = "Заблокировать на…";
+    btnBlock.textContent = "Заблокировать";
     btnBlock.addEventListener("click", () => {
-      const mins = Math.max(1, parseFloat(blockMins.value) || 60);
+      const mins = validateBlockMinutes(blockMins.value);
+      if (mins === null) return;
       const a = api();
       if (a) a.block_request(req.request_id, mins);
     });
+    blockGroup.appendChild(blockLabel);
     blockGroup.appendChild(blockMins);
+    blockGroup.appendChild(blockUnit);
     blockGroup.appendChild(btnBlock);
 
     actions.appendChild(leftBtns);
-    actions.appendChild(blockGroup);
 
     cardEl.appendChild(head);
     cardEl.appendChild(trustRow);
     cardEl.appendChild(actions);
+    cardEl.appendChild(blockGroup);
     return cardEl;
   }
 
@@ -368,9 +424,9 @@
     const active = Array.isArray(hostState.active_sessions) ? hostState.active_sessions : [];
     const devices = Array.isArray(hostState.devices) ? hostState.devices : [];
 
-    // Tab count badge
-    tabDevicesCount.textContent = String(devices.length);
-    tabDevicesCount.classList.toggle("hidden", devices.length === 0);
+    // Devices button count badge
+    devicesCount.textContent = String(devices.length);
+    devicesCount.classList.toggle("hidden", devices.length === 0);
 
     // Incoming requests (inside screen tab AND floating above video if overlay hidden)
     requestListEl.innerHTML = "";
@@ -465,24 +521,31 @@
       } else {
         const blockRow = document.createElement("div");
         blockRow.className = "device-block-row";
+        const lbl = document.createElement("span");
+        lbl.className = "block-label";
+        lbl.textContent = "Блокировка на:";
         const minsInput = document.createElement("input");
         minsInput.type = "number";
         minsInput.min = "1";
         minsInput.max = "43200";
+        minsInput.step = "1";
         minsInput.value = "60";
         minsInput.className = "mini-num";
-        minsInput.title = "Время блокировки (мин)";
+        minsInput.title = "Длительность блокировки в минутах (1–43200)";
         const unit = document.createElement("span");
-        unit.textContent = "мин";
+        unit.className = "block-unit";
+        unit.textContent = "мин.";
         const btnBlock = document.createElement("button");
         btnBlock.type = "button";
         btnBlock.className = "btn btn-danger btn-compact";
         btnBlock.textContent = "Заблокировать";
         btnBlock.addEventListener("click", () => {
-          const mins = Math.max(1, parseFloat(minsInput.value) || 60);
+          const mins = validateBlockMinutes(minsInput.value);
+          if (mins === null) return;
           const a = api();
           if (a) a.block_device(dev.device_id, mins);
         });
+        blockRow.appendChild(lbl);
         blockRow.appendChild(minsInput);
         blockRow.appendChild(unit);
         blockRow.appendChild(btnBlock);
@@ -628,6 +691,11 @@
     }
 
     const st = state.status || "disconnected";
+    const sessionInactive = st === "disconnected" || st === "connecting" || st === "awaiting_approval" || st === "ended" || st === "error";
+    if (sessionInactive && hasFrame) {
+      clearFrame();
+    }
+
     statusDot.className = "status-dot";
     if (st === "connected") statusDot.classList.add("dot-connected");
     else if (st === "connecting" || st === "awaiting_approval") statusDot.classList.add("dot-connecting");
@@ -637,25 +705,25 @@
     statusDot.title = STATUS_TITLES[st] || st;
 
     peerNameEl.textContent = state.peer_name || "ScreenPeak";
-    encBadge.classList.toggle("hidden", !state.encrypted);
+    encBadge.classList.toggle("hidden", !state.encrypted || sessionInactive);
     staticBadge.classList.toggle("hidden", !(st === "connected" && state.is_static));
 
     const fpsLabel = st === "connected" ? `${Number(state.fps || 0).toFixed(0)} fps` : "-- fps";
-    const pingLabel = state.ping_ms > 0 ? `${Number(state.ping_ms).toFixed(1)} ms` : "-- ms";
-    const encLabel = state.encode_ms > 0 ? `ENC ${Number(state.encode_ms).toFixed(1)} ms` : "ENC --";
-    const backendLabel = shortBackendLabel(state.capture_backend);
+    const pingLabel = st === "connected" && state.ping_ms > 0 ? `${Number(state.ping_ms).toFixed(1)} ms` : "-- ms";
+    const encLabel = st === "connected" && state.encode_ms > 0 ? `ENC ${Number(state.encode_ms).toFixed(1)} ms` : "ENC --";
+    const backendLabel = st === "connected" ? shortBackendLabel(state.capture_backend) : "--";
 
     metricFps.textContent = st === "connected" ? `${Number(state.fps || 0).toFixed(0)} к/с` : "-- к/с";
-    metricPing.textContent = state.ping_ms > 0 ? `${Number(state.ping_ms).toFixed(1)} мс` : "-- мс";
-    metricEnc.textContent = state.encode_ms > 0 ? `enc ${Number(state.encode_ms).toFixed(1)}` : "enc --";
-    metricRes.textContent = state.width && state.height ? `${state.width}×${state.height}` : "--";
+    metricPing.textContent = st === "connected" && state.ping_ms > 0 ? `${Number(state.ping_ms).toFixed(1)} мс` : "-- мс";
+    metricEnc.textContent = st === "connected" && state.encode_ms > 0 ? `enc ${Number(state.encode_ms).toFixed(1)}` : "enc --";
+    metricRes.textContent = st === "connected" && state.width && state.height ? `${state.width}×${state.height}` : "--";
 
     pillFps.textContent = fpsLabel;
     pillPing.textContent = pingLabel;
     pillEnc.textContent = encLabel;
     pillBackend.textContent = backendLabel;
     pillBackend.classList.toggle("is-fallback", backendLabel === "mss");
-    statsPill.classList.toggle("hidden", st === "disconnected" || st === "awaiting_approval");
+    statsPill.classList.toggle("hidden", sessionInactive);
     statsPill.classList.toggle("is-pinned", hudPinned);
     btnPin.classList.toggle("is-active", hudPinned);
     btnPin.setAttribute("aria-pressed", String(hudPinned));
@@ -663,32 +731,36 @@
     iconPause.classList.toggle("hidden", Boolean(state.paused));
     iconPlay.classList.toggle("hidden", !state.paused);
 
-    renderMonitors(state.monitors || [], state.monitor_idx || 0);
+    renderMonitors(sessionInactive ? [] : (state.monitors || []), state.monitor_idx || 0);
 
     if (state.hotkey_display) {
       hintHotkey.textContent = `${state.hotkey_display} · Esc — скрыть`;
     }
     const extras = [];
-    if (state.capture_backend && state.capture_backend !== "idle") extras.push(shortBackendLabel(state.capture_backend));
-    if (state.encoder_backend) extras.push(state.encoder_backend);
-    if (state.bitrate_mbps > 0) extras.push(`${Number(state.bitrate_mbps).toFixed(2)} Мбит/с`);
-    if (state.dropped_frames > 0) extras.push(`сброс ${state.dropped_frames}`);
+    if (!sessionInactive) {
+      if (state.capture_backend && state.capture_backend !== "idle") extras.push(shortBackendLabel(state.capture_backend));
+      if (state.encoder_backend) extras.push(state.encoder_backend);
+      if (state.bitrate_mbps > 0) extras.push(`${Number(state.bitrate_mbps).toFixed(2)} Мбит/с`);
+      if (state.dropped_frames > 0) extras.push(`сброс ${state.dropped_frames}`);
+    }
     hintExtra.textContent = extras.join(" · ");
 
     footerStatus.textContent = state.enable_encryption === false
       ? "Локальная сеть · без шифрования"
       : "Локальная сеть · X25519 + AES-256-GCM";
 
-    const showOverlay = st === "disconnected" || st === "connecting" || st === "awaiting_approval" || st === "error";
-    if (st === "disconnected" || st === "awaiting_approval") hasFrame = false;
-    overlay.classList.toggle("visible", showOverlay || (!hasFrame && st !== "paused"));
-    card.classList.toggle("force-hud", st === "paused" || st === "error");
+    overlay.classList.toggle("visible", sessionInactive || (!hasFrame && st !== "paused"));
+    card.classList.toggle("force-hud", st === "paused");
 
     const errMsg = String(state.error_message || "").trim();
     const isPermErr = errMsg.toLowerCase().includes("запись экрана") || errMsg.toLowerCase().includes("screen recording");
     if (isPermErr) permBanner.classList.remove("hidden");
 
-    const showErrBanner = Boolean(errMsg && !isPermErr && st !== "connecting");
+    const showEndedBanner = st === "ended";
+    endedBanner.classList.toggle("hidden", !showEndedBanner);
+    endedText.textContent = showEndedBanner ? (errMsg || "Сессия завершена принимающим компьютером.") : "";
+
+    const showErrBanner = Boolean(errMsg && !isPermErr && st === "error");
     errorBanner.classList.toggle("hidden", !showErrBanner);
     errorText.textContent = showErrBanner ? errMsg : "";
 
@@ -698,6 +770,9 @@
     } else if (st === "connecting") {
       overlayTitle.textContent = "Подключение…";
       overlayMessage.textContent = errMsg || state.peer_name || `${state.target_host}:${state.target_port}`;
+    } else if (st === "ended") {
+      overlayTitle.textContent = "Сессия завершена";
+      overlayMessage.textContent = "Выберите устройство для нового подключения.";
     } else if (st === "error") {
       overlayTitle.textContent = "Подключение не выполнено";
       overlayMessage.textContent = isPermErr ? "Выдайте разрешение и повторите попытку." : "Попробуйте снова или проверьте устройство.";
@@ -740,6 +815,8 @@
             applyPermissionState(msg.permission);
           } else if (msg.type === "update" && msg.update_state) {
             applyUpdateState(msg.update_state, false);
+          } else if (msg.type === "clear_frame") {
+            clearFrame();
           }
         } catch (_) {}
         return;
@@ -747,8 +824,11 @@
 
       const buf = evt.data;
       if (buf && buf.byteLength > 12) {
-        const jpegSlice = new Uint8Array(buf, 12);
-        scheduleDecode(new Blob([jpegSlice], { type: "image/jpeg" }));
+        const st = currentState ? currentState.status : "disconnected";
+        if (st === "connected" || st === "paused") {
+          const jpegSlice = new Uint8Array(buf, 12);
+          scheduleDecode(new Blob([jpegSlice], { type: "image/jpeg" }));
+        }
       }
     };
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import multiprocessing
+import os
 import sys
 
 from . import __app_name__, __version__
@@ -45,6 +46,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run viewer client only without starting local capture server",
     )
     parser.add_argument("--no-tray", action="store_true", help="Disable tray / status bar icon")
+    parser.add_argument(
+        "--hidden",
+        action="store_true",
+        help="Start hidden in the tray / menu bar instead of opening the main window immediately",
+    )
     parser.add_argument("--debug", action="store_true", help="Enable verbose logging and WebView debug tools")
     parser.add_argument(
         "--debug-perf",
@@ -60,6 +66,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     setup_logging(debug=args.debug, debug_perf=args.debug_perf)
+    logging.getLogger(__name__).info(
+        "Process start: pid=%d ppid=%d role=main version=%s argv=%s",
+        os.getpid(),
+        os.getppid(),
+        __version__,
+        sys.argv[1:] if argv is None else argv,
+    )
 
     app = ScreenPeekApp(
         config_path=args.config,
@@ -73,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         server_only=args.server_only,
         viewer_only=args.viewer_only,
         no_tray=args.no_tray,
+        hidden=args.hidden,
         debug=args.debug,
         debug_perf=args.debug_perf,
     )

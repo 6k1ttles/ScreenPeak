@@ -19,7 +19,7 @@
         <!-- Плавающая плашка активного подключения к этому ПК поверх видео -->
         <div id="floating-host-bar" class="floating-host-bar no-drag hidden"></div>
 
-        <!-- Основной экран / вкладки «Экран» и «Устройства» -->
+        <!-- Основной экран / раздел «Устройства» -->
         <div id="overlay" class="overlay visible">
           <div class="overlay-topbar no-drag">
             <div class="brand-mini">
@@ -31,13 +31,11 @@
               </svg>
               <span class="brand-mini-name">ScreenPeak</span>
             </div>
-
-            <nav class="tabs" role="tablist">
-              <button id="tab-screen" type="button" class="tab-btn is-active" role="tab" aria-selected="true">Экран</button>
-              <button id="tab-devices" type="button" class="tab-btn" role="tab" aria-selected="false">
-                Устройства <span id="tab-devices-count" class="tab-count hidden">0</span>
-              </button>
-            </nav>
+            <button id="btn-overlay-close" type="button" class="topbar-close" title="Скрыть в трей (Esc)" aria-label="Скрыть окно">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7">
+                <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+              </svg>
+            </button>
           </div>
 
           <div class="overlay-content no-drag">
@@ -75,6 +73,11 @@
                 <button id="btn-do-update" type="button" class="btn btn-primary btn-compact">Обновить</button>
               </div>
 
+              <!-- Компактный нейтральный баннер завершения сессии -->
+              <div id="ended-banner" class="banner banner-neutral hidden">
+                <div id="ended-text" class="banner-text"></div>
+              </div>
+
               <!-- Компактный красный баннер ошибки -->
               <div id="error-banner" class="banner banner-err hidden">
                 <div id="error-text" class="banner-text"></div>
@@ -82,7 +85,7 @@
 
               <!-- Найденные устройства в локальной сети -->
               <div id="peer-section" class="peer-section hidden">
-                <div class="section-label">Устройства в сети</div>
+                <div class="section-label">Устройства в локальной сети</div>
                 <div id="peer-list" class="peer-list"></div>
               </div>
 
@@ -92,18 +95,24 @@
                 <button type="submit" class="btn btn-primary">Подключить</button>
               </form>
 
-              <!-- Вторичные действия -->
+              <!-- Центральная навигация -->
               <div class="overlay-actions">
                 <button id="btn-self-view" type="button" class="btn btn-ghost">Этот экран</button>
+                <button id="btn-open-devices" type="button" class="btn btn-ghost">
+                  Устройства <span id="devices-count" class="btn-count hidden">0</span>
+                </button>
                 <button id="btn-overlay-settings" type="button" class="btn btn-ghost">Настройки</button>
               </div>
             </div>
 
-            <!-- ========== Вкладка «Устройства» ========== -->
+            <!-- ========== Самостоятельный раздел «Устройства» ========== -->
             <div id="pane-devices" class="tab-pane hidden">
-              <div class="devices-head">
-                <div class="overlay-title" style="font-size:13.5px;">История устройств</div>
-                <div class="overlay-subtitle">Доверие, блокировки и счётчик общих сессий</div>
+              <div class="devices-topbar">
+                <button id="btn-devices-back" type="button" class="btn btn-ghost btn-compact">← Назад</button>
+                <div class="devices-head">
+                  <div class="overlay-title" style="font-size:13.5px;">История устройств</div>
+                  <div class="overlay-subtitle">Доверие, блокировки и счётчик общих сессий</div>
+                </div>
               </div>
               <div id="devices-list" class="devices-list"></div>
             </div>
@@ -115,7 +124,7 @@
             <div class="footer-right">
               <span id="viewer-toast" class="viewer-toast"></span>
               <button id="btn-version" type="button" class="version-pill" title="Проверить обновления">
-                <span id="version-label">v0.1.6</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
+                <span id="version-label">v0.1.7</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
               </button>
             </div>
           </div>

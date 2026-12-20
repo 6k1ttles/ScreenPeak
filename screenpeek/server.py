@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import hmac
 import logging
 import platform
 import secrets
@@ -166,11 +167,14 @@ class ClientSession:
     last_scale: float = -1.0
     cipher: Any = None
     sender_task: asyncio.Task[None] | None = None
+    session_id: str = field(default_factory=lambda: secrets.token_hex(4))
+    close_reason: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def to_active_dict(self) -> dict[str, Any]:
         return {
             "client_id": self.client_id,
+            "session_id": self.session_id,
             "device_id": self.device_id,
             "device_name": self.device_name or self.remote_ip or f"Клиент #{self.client_id}",
             "ip": self.remote_ip,
@@ -192,6 +196,8 @@ class ScreenPeekServer:
         peer_store: PeerStore | None = None,
         on_host_state_changed: Callable[[dict[str, Any]], None] | None = None,
         on_incoming_request: Callable[[dict[str, Any]], None] | None = None,
+        on_activate: Callable[[], None] | None = None,
+        instance_token: str = "",
         require_auth: bool = False,
         debug_perf: bool = False,
     ) -> None:
@@ -202,6 +208,8 @@ class ScreenPeekServer:
         self._peer_store = peer_store or PeerStore()
         self._on_host_state_changed = on_host_state_changed
         self._on_incoming_request = on_incoming_request
+        self._on_activate = on_activate
+        self._instance_token = str(instance_token or "")
 
         self._capturer_factory = capturer_factory or create_capturer
         self._encoder_factory = encoder_factory or JpegEncoder
@@ -307,6 +315,7 @@ class ScreenPeekServer:
             return {"ok": False, "error": "Запрос уже неактуален"}
         req.decision = "approve"
         req.trust_minutes = max(0.0, float(trust_minutes or 0.0))
+        logger.info("Host approved request %s (device=%s trust_min=%.1f)", req.request_id, req.device_id, req.trust_minutes)
         if self._loop is not None:
             self._loop.call_soon_threadsafe(req.event.set)
         return {"ok": True}
@@ -317,6 +326,7 @@ class ScreenPeekServer:
         if req is None:
             return {"ok": False, "error": "Запрос уже неактуален"}
         req.decision = "decline"
+        logger.info("Host declined request %s (device=%s)", req.request_id, req.device_id)
         if self._loop is not None:
             self._loop.call_soon_threadsafe(req.event.set)
         return {"ok": True}
@@ -327,19 +337,26 @@ class ScreenPeekServer:
         if req is None:
             return {"ok": False, "error": "Запрос уже неактуален"}
         req.decision = "block"
-        req.block_minutes = max(1.0, float(block_minutes or 60.0))
+        req.block_minutes = max(1.0, min(43200.0, float(block_minutes or 60.0)))
+        logger.info("Host blocked request %s (device=%s minutes=%.1f)", req.request_id, req.device_id, req.block_minutes)
         if self._loop is not None:
             self._loop.call_soon_threadsafe(req.event.set)
         return {"ok": True}
 
-    def _schedule_close_ws(self, ws: web.WebSocketResponse, message: str = "Отключено хостом") -> None:
+    def _schedule_close_ws(
+        self,
+        ws: web.WebSocketResponse,
+        message: str = "Отключено хостом",
+        *,
+        reason: str = "host_disconnect",
+    ) -> None:
         loop = self._loop
         if loop is None or not loop.is_running() or ws.closed:
             return
 
         async def _close() -> None:
             try:
-                await self._send_control(ws, "rejected", {"reason": "disconnected", "message": message})
+                await self._send_control(ws, "rejected", {"reason": reason, "message": message})
                 await ws.close(code=1000, message=message.encode("utf-8", errors="ignore")[:100])
             except Exception:
                 pass
@@ -351,25 +368,62 @@ class ScreenPeekServer:
             session = self._clients.get(int(client_id))
         if session is None:
             return {"ok": False, "error": "Сессия не найдена"}
-        self._schedule_close_ws(session.ws, "Сессия завершена принимающим компьютером.")
+        session.close_reason = "host_disconnect"
+        logger.info(
+            "Host disconnecting viewer #%d (session=%s device=%s ip=%s reason=host_disconnect)",
+            session.client_id,
+            session.session_id,
+            session.device_id,
+            session.remote_ip,
+        )
+        self._schedule_close_ws(
+            session.ws,
+            "Сессия завершена принимающим компьютером.",
+            reason="host_disconnect",
+        )
         return {"ok": True}
 
     def disconnect_all_clients(self) -> dict[str, Any]:
         with self._clients_lock:
             sessions = list(self._clients.values())
         for session in sessions:
-            self._schedule_close_ws(session.ws, "Сессия завершена принимающим компьютером.")
+            session.close_reason = "host_disconnect"
+            logger.info(
+                "Host disconnecting viewer #%d (session=%s device=%s ip=%s reason=host_disconnect)",
+                session.client_id,
+                session.session_id,
+                session.device_id,
+                session.remote_ip,
+            )
+            self._schedule_close_ws(
+                session.ws,
+                "Сессия завершена принимающим компьютером.",
+                reason="host_disconnect",
+            )
         return {"ok": True, "count": len(sessions)}
 
     def block_device(self, device_id: str, *, minutes: float = 60.0) -> dict[str, Any]:
         did = str(device_id).strip()
         if not did:
             return {"ok": False, "error": "Не указан ID устройства"}
-        rec = self._peer_store.set_block(did, max(1.0, float(minutes or 60.0)))
+        mins = max(1.0, min(43200.0, float(minutes or 60.0)))
+        rec = self._peer_store.set_block(did, mins)
         with self._clients_lock:
             active_for_device = [c for c in self._clients.values() if c.device_id == did]
         for session in active_for_device:
-            self._schedule_close_ws(session.ws, "Устройство заблокировано.")
+            session.close_reason = "blocked"
+            logger.info(
+                "Blocking active viewer #%d (session=%s device=%s minutes=%.1f)",
+                session.client_id,
+                session.session_id,
+                session.device_id,
+                mins,
+            )
+            self._schedule_close_ws(
+                session.ws,
+                f"Устройство заблокировано на {int(mins)} мин.",
+                reason="blocked",
+            )
         self._emit_host_state()
         return {"ok": True, "device": rec.to_dict()}
 
@@ -422,7 +476,22 @@ class ScreenPeekServer:
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/info", self._handle_info)
         app.router.add_get("/stream", self._handle_stream)
+        app.router.add_post("/activate", self._handle_activate)
         return app
+
+    async def _handle_activate(self, request: web.Request) -> web.Response:
+        if request.remote not in ("127.0.0.1", "::1"):
+            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+        token = request.headers.get("X-ScreenPeak-Instance", "")
+        if not self._instance_token or not hmac.compare_digest(token, self._instance_token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        logger.info("Received single-instance /activate request; revealing window")
+        if self._on_activate is not None:
+            try:
+                self._on_activate()
+            except Exception:
+                logger.exception("on_activate callback failed")
+        return web.json_response({"ok": True})
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -456,12 +525,13 @@ class ScreenPeekServer:
         )
 
     async def stop(self) -> None:
+        t0 = time.monotonic()
         # Cancel any pending approval waiters immediately so shutdown never hangs.
         with self._pending_lock:
             pending = list(self._pending.values())
             self._pending.clear()
         for req in pending:
-            req.decision = "decline"
+            req.decision = "shutdown"
             req.event.set()
 
         with self._clients_lock:
@@ -469,6 +539,7 @@ class ScreenPeekServer:
             self._clients.clear()
 
         for client in clients:
+            client.close_reason = client.close_reason or "server_shutdown"
             if client.sender_task is not None:
                 client.sender_task.cancel()
             try:
@@ -480,6 +551,7 @@ class ScreenPeekServer:
                 pass
 
         await self._stop_capture_worker_async()
+        t_cap = (time.monotonic() - t0) * 1000.0
 
         if self._site is not None:
             try:
@@ -493,7 +565,7 @@ class ScreenPeekServer:
             except Exception:
                 pass
             self._runner = None
-        logger.info("ScreenPeak server stopped")
+        logger.info("ScreenPeak server stopped (capture_stop=%.0fms total=%.0fms)", t_cap, (time.monotonic() - t0) * 1000.0)
 
     def _is_authorized(self, request: web.Request) -> bool:
         auth_header = request.headers.get("Authorization")
@@ -624,7 +696,9 @@ class ScreenPeekServer:
                         ip=remote_ip,
                         platform=client_platform,
                     )
-                    request_id = secrets.token_hex(6)
+                    request_id = str(decoded_hello.get("request_id") or "").strip()[:32] or secrets.token_hex(6)
+                    conn_reason = str(decoded_hello.get("connect_reason") or "manual").strip()[:32]
+                    conn_attempt = int(decoded_hello.get("reconnect_attempt") or 0)
                     approval = PendingApproval(
                         request_id=request_id,
                         device_id=client_device_id,
@@ -635,15 +709,31 @@ class ScreenPeekServer:
                         created_at=time.time(),
                         event=asyncio.Event(),
                     )
+                    # Deduplicate: supersede any stale pending request from the same device_id.
+                    superseded: list[PendingApproval] = []
                     with self._pending_lock:
+                        for old_id, old_req in list(self._pending.items()):
+                            if old_req.device_id == client_device_id:
+                                old_req.decision = "superseded"
+                                superseded.append(self._pending.pop(old_id))
                         self._pending[request_id] = approval
+                    for old_req in superseded:
+                        logger.info(
+                            "Superseding duplicate pending request %s from device=%s with %s",
+                            old_req.request_id,
+                            client_device_id,
+                            request_id,
+                        )
+                        old_req.event.set()
                     logger.info(
-                        "Incoming request %s from %s (%s, ip=%s, sessions=%d)",
+                        "Incoming request %s from %s (%s, ip=%s, sessions=%d, reason=%s, attempt=%d)",
                         request_id,
                         client_name,
                         client_device_id,
                         remote_ip,
                         rec.session_count,
+                        conn_reason,
+                        conn_attempt,
                     )
                     await self._send_control(
                         ws,
@@ -669,10 +759,34 @@ class ScreenPeekServer:
                                 continue
                     finally:
                         with self._pending_lock:
-                            self._pending.pop(request_id, None)
+                            if self._pending.get(request_id) is approval:
+                                self._pending.pop(request_id, None)
                         self._emit_host_state()
 
                     if ws.closed:
+                        logger.info("Pending request %s cancelled by client disconnect (device=%s)", request_id, client_device_id)
+                        return ws
+                    if approval.decision == "superseded":
+                        await self._send_control(
+                            ws,
+                            "rejected",
+                            {
+                                "reason": "superseded",
+                                "message": "Запрос заменён новым подключением.",
+                            },
+                        )
+                        await ws.close(code=1000, message=b"Superseded")
+                        return ws
+                    if approval.decision == "shutdown":
+                        await self._send_control(
+                            ws,
+                            "rejected",
+                            {
+                                "reason": "host_disconnect",
+                                "message": "Принимающий компьютер завершает работу.",
+                            },
+                        )
+                        await ws.close(code=1001, message=b"Server shutting down")
                         return ws
                     if approval.decision == "block":
                         self._peer_store.set_block(
@@ -694,15 +808,23 @@ class ScreenPeekServer:
                         await ws.close(code=1008, message=b"Blocked")
                         return ws
                     if approval.decision != "approve":
+                        timed_out = approval.decision == "pending"
+                        reason_code = "approval_timeout" if timed_out else "declined"
+                        msg_text = (
+                            "Время ожидания подтверждения истекло."
+                            if timed_out
+                            else "Запрос на подключение отклонён."
+                        )
+                        logger.info("Request %s closed with reason=%s (device=%s)", request_id, reason_code, client_device_id)
                         await self._send_control(
                             ws,
                             "rejected",
                             {
-                                "reason": "declined",
-                                "message": "Запрос на подключение отклонён.",
+                                "reason": reason_code,
+                                "message": msg_text,
                             },
                         )
-                        await ws.close(code=1008, message=b"Declined")
+                        await ws.close(code=1008, message=reason_code.encode("ascii"))
                         return ws
                     if approval.trust_minutes > 0:
                         self._peer_store.set_trust(
@@ -759,13 +881,21 @@ class ScreenPeekServer:
                 self._apply_session_params(session, initial_hello)
             self._clients[client_id] = session
 
-        logger.info("Viewer #%d connected: name=%s id=%s ip=%s", client_id, client_name, client_device_id, remote_ip)
+        logger.info(
+            "Viewer #%d connected: session=%s name=%s id=%s ip=%s",
+            client_id,
+            session.session_id,
+            client_name,
+            client_device_id,
+            remote_ip,
+        )
         self._emit_host_state()
         session.sender_task = asyncio.create_task(self._client_sender_loop(session))
 
         with self._monitors_lock:
             monitors = list(self._monitors_cache)
         welcome_payload: dict[str, Any] = {
+            "session_id": session.session_id,
             "device_id": self._config.device_id,
             "device_name": self._config.device_name,
             "platform": platform.system().lower(),
@@ -988,7 +1118,14 @@ class ScreenPeekServer:
                 except (asyncio.CancelledError, Exception):
                     pass
             session.slot.clear()
-            logger.info("Viewer #%d disconnected (%s, sent %d frames)", client_id, session.device_name, session.sent_frames)
+            logger.info(
+                "Viewer #%d disconnected (session=%s name=%s reason=%s sent=%d)",
+                client_id,
+                session.session_id,
+                session.device_name,
+                session.close_reason or "client_close",
+                session.sent_frames,
+            )
         self._ensure_capture_state()
         self._emit_host_state()
 

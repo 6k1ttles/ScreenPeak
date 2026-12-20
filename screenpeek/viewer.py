@@ -25,6 +25,7 @@ import os
 import platform
 import queue as stdlib_queue
 import secrets
+import signal
 import struct
 import subprocess
 import sys
@@ -118,10 +119,56 @@ class LocalFrameSlot:
             except asyncio.TimeoutError:
                 return None
 
+    def clear(self) -> None:
+        with self._lock:
+            self._item = None
+            self._event.clear()
+
+
+def should_auto_reconnect(
+    *,
+    want_connected: bool,
+    was_approved: bool,
+    rejected: bool,
+    disconnect_reason: str,
+    gen: int,
+    current_gen: int,
+) -> bool:
+    """Strict reconnect policy: only recover an already-approved session on transient drops.
+
+    Trust grants permission to connect without prompting — it never instructs the
+    client to connect automatically on launch, discovery, decline, block, or
+    intentional disconnect by either side.
+    """
+    if not want_connected or not was_approved or rejected:
+        return False
+    if gen != current_gen:
+        return False
+    return disconnect_reason in ("network_loss", "unexpected_close")
+
+
+def is_parent_alive(expected_parent_pid: int) -> bool:
+    """Return False when the spawning parent process has exited (POSIX reparenting)."""
+    if expected_parent_pid <= 0:
+        return True
+    try:
+        cur_ppid = os.getppid()
+        if cur_ppid != expected_parent_pid:
+            return False
+        if sys.platform != "win32":
+            os.kill(expected_parent_pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
 
 @dataclass
 class ViewerRuntimeState:
-    status: str = "disconnected"  # disconnected | connecting | connected | paused | error
+    status: str = "disconnected"  # disconnected | connecting | awaiting_approval | connected | paused | ended | error
     target_host: str = ""
     target_port: int = 0
     peer_name: str = ""
@@ -210,6 +257,9 @@ class ViewerCore:
         self._remote_ws: aiohttp.ClientWebSocketResponse | None = None
         self._active_target: tuple[str, int, bool] | None = None
         self._want_connected = False
+        self._session_gen = 0
+        self._active_session_id = ""
+        self._disconnect_reason = ""
         self._ping_seq = 0
         self._pending_pings: dict[int, float] = {}
 
@@ -389,6 +439,48 @@ class ViewerCore:
         for slot in slots:
             slot.put(item)
 
+    def _clear_local_frames(self) -> None:
+        with self._ui_socket_lock:
+            slots = [slot for _ws, slot in self._ui_sockets.values()]
+        for slot in slots:
+            slot.clear()
+        self._broadcast_ui_json({"type": "clear_frame"})
+
+    def _reset_stream_metrics_locked(self) -> None:
+        self._state.fps = 0.0
+        self._state.capture_fps = 0.0
+        self._state.ping_ms = 0.0
+        self._state.encode_ms = 0.0
+        self._state.bitrate_mbps = 0.0
+        self._state.width = 0
+        self._state.height = 0
+        self._state.dropped_frames = 0
+        self._state.is_static = False
+        self._state.paused = False
+        self._state.encrypted = False
+        self._state.capture_backend = ""
+        self._state.encoder_backend = ""
+        self._state.monitors = []
+        self._state.peer_platform = ""
+        self._pending_pings.clear()
+
+    def _clear_session_and_emit(
+        self,
+        *,
+        status: str,
+        message: str = "",
+        keep_peer_name: bool = False,
+    ) -> None:
+        self._clear_local_frames()
+        with self._state_lock:
+            self._reset_stream_metrics_locked()
+            self._state.status = status
+            self._state.error_message = message
+            if not keep_peer_name:
+                self._state.peer_name = ""
+                self._state.is_self_view = False
+        self._emit_state()
+
     def _emit_state(self) -> None:
         snapshot = self.get_state()
         self._broadcast_ui_json({"type": "state", "state": snapshot})
@@ -442,25 +534,31 @@ class ViewerCore:
             )
         self._emit_state()
 
-    def connect(self, host: str, port: int, *, is_self_view: bool = False) -> None:
+    def connect(self, host: str, port: int, *, is_self_view: bool = False, reason: str = "manual") -> None:
         self._active_target = (host, int(port), is_self_view)
         self._want_connected = True
+        self._session_gen += 1
+        gen = self._session_gen
+        logger.info("Viewer connect requested: target=%s:%d self=%s reason=%s gen=%d", host, int(port), is_self_view, reason, gen)
         loop = self._loop
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(
-                self._connect_async(host, int(port), is_self_view=is_self_view), loop
+                self._connect_async(host, int(port), is_self_view=is_self_view, gen=gen, connect_reason=reason), loop
             )
 
     def reconnect_last(self) -> None:
         target = self._active_target
         if target is not None:
-            self.connect(target[0], target[1], is_self_view=target[2])
+            self.connect(target[0], target[1], is_self_view=target[2], reason="manual")
 
-    def disconnect(self) -> None:
+    def disconnect(self, *, reason: str = "client_disconnect") -> None:
         self._want_connected = False
+        self._disconnect_reason = reason
+        self._session_gen += 1
+        logger.info("Viewer disconnect requested: reason=%s gen=%d prev_session=%s", reason, self._session_gen, self._active_session_id or "-")
         loop = self._loop
         if loop is not None and loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(self._disconnect_async(), loop)
+            fut = asyncio.run_coroutine_threadsafe(self._disconnect_async(reason=reason), loop)
             try:
                 fut.result(timeout=2.0)
             except Exception:
@@ -501,7 +599,8 @@ class ViewerCore:
         except Exception:
             pass
 
-    async def _disconnect_async(self) -> None:
+    async def _disconnect_async(self, *, reason: str = "client_disconnect", emit_state: bool = True) -> None:
+        self._disconnect_reason = reason
         task = self._stream_task
         self._stream_task = None
         if task is not None and not task.done():
@@ -517,35 +616,68 @@ class ViewerCore:
                 await ws.close()
             except Exception:
                 pass
-        with self._state_lock:
-            self._state.status = "disconnected"
-            self._state.fps = 0.0
-            self._state.capture_fps = 0.0
-            self._state.bitrate_mbps = 0.0
-            self._state.paused = False
-            self._state.error_message = ""
-        self._emit_state()
+        self._active_session_id = ""
+        if emit_state:
+            self._clear_session_and_emit(status="disconnected", message="", keep_peer_name=False)
+        else:
+            self._clear_local_frames()
+            with self._state_lock:
+                self._reset_stream_metrics_locked()
 
-    async def _connect_async(self, host: str, port: int, *, is_self_view: bool = False) -> None:
-        await self._disconnect_async()
+    async def _connect_async(
+        self,
+        host: str,
+        port: int,
+        *,
+        is_self_view: bool = False,
+        gen: int | None = None,
+        connect_reason: str = "manual",
+    ) -> None:
+        if gen is not None and gen != self._session_gen:
+            return
+        active_gen = self._session_gen if gen is None else gen
+        await self._disconnect_async(reason="replaced", emit_state=False)
+        if active_gen != self._session_gen:
+            return
         self._want_connected = True
+        self._disconnect_reason = ""
         with self._state_lock:
+            self._reset_stream_metrics_locked()
             self._state.status = "connecting"
             self._state.target_host = host
             self._state.target_port = port
             self._state.peer_name = "Этот экран (локально)" if is_self_view else f"{host}:{port}"
             self._state.is_self_view = is_self_view
             self._state.error_message = ""
-            self._state.paused = False
         self._emit_state()
-        self._stream_task = asyncio.create_task(self._stream_loop(host, port, is_self_view=is_self_view))
+        self._stream_task = asyncio.create_task(
+            self._stream_loop(
+                host,
+                port,
+                is_self_view=is_self_view,
+                gen=active_gen,
+                connect_reason=connect_reason,
+            )
+        )
 
-    async def _stream_loop(self, host: str, port: int, *, is_self_view: bool) -> None:
+    async def _stream_loop(
+        self,
+        host: str,
+        port: int,
+        *,
+        is_self_view: bool,
+        gen: int | None = None,
+        connect_reason: str = "manual",
+    ) -> None:
+        my_gen = self._session_gen if gen is None else gen
         url = f"ws://{host}:{port}/stream"
         headers = self._security.authenticator.authorization_header()
         reconnect_attempt = 0
+        next_reason = connect_reason
+        prev_close_reason = ""
 
-        while self._want_connected:
+        while self._want_connected and my_gen == self._session_gen:
+            request_id = secrets.token_hex(6)
             client_priv, client_pub = generate_ephemeral_keypair()
             cipher_box: dict[str, Any] = {"cipher": None}
             frame_times: deque[float] = deque(maxlen=120)
@@ -553,9 +685,25 @@ class ViewerCore:
             last_ui_push = 0.0
             ping_task: asyncio.Task[None] | None = None
             rejected = False
+            rejected_reason = ""
+            rejected_message = ""
+            was_approved = False
+            close_reason = "unexpected_close"
+
+            logger.info(
+                "Opening stream: target=%s:%d req=%s reason=%s attempt=%d prev_reason=%s gen=%d",
+                host,
+                port,
+                request_id,
+                next_reason,
+                reconnect_attempt,
+                prev_close_reason or "-",
+                my_gen,
+            )
 
             try:
-                timeout = aiohttp.ClientTimeout(total=15, sock_connect=5)
+                # Never set total timeout on a WebSocket stream (it kills waiting/active sessions).
+                timeout = aiohttp.ClientTimeout(total=None, sock_connect=5.0, sock_read=None)
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     async with session.ws_connect(
                         url,
@@ -563,11 +711,16 @@ class ViewerCore:
                         heartbeat=15.0,
                         max_msg_size=16 * 1024 * 1024,
                     ) as ws:
+                        if my_gen != self._session_gen or not self._want_connected:
+                            close_reason = "cancel"
+                            break
                         self._remote_ws = ws
-                        reconnect_attempt = 0
                         await self._send_remote_control(
                             "hello",
                             {
+                                "request_id": request_id,
+                                "connect_reason": next_reason,
+                                "reconnect_attempt": reconnect_attempt,
                                 "device_id": self._config.device_id,
                                 "device_name": self._config.device_name,
                                 "platform": platform.system().lower(),
@@ -580,15 +733,41 @@ class ViewerCore:
                         )
 
                         async for msg in ws:
+                            if my_gen != self._session_gen:
+                                close_reason = "cancel"
+                                break
                             if msg.type == WSMsgType.TEXT:
-                                mtype = self._handle_server_control(
+                                mtype, payload = self._handle_server_control(
                                     msg.data, client_priv=client_priv, cipher_box=cipher_box
                                 )
-                                if mtype == "welcome" and ping_task is None:
-                                    ping_task = asyncio.create_task(self._ping_loop(ws))
+                                if mtype == "welcome":
+                                    was_approved = True
+                                    reconnect_attempt = 0
+                                    self._active_session_id = str(payload.get("session_id") or request_id)
+                                    logger.info(
+                                        "Stream approved: target=%s:%d req=%s session=%s",
+                                        host,
+                                        port,
+                                        request_id,
+                                        self._active_session_id,
+                                    )
+                                    if ping_task is None:
+                                        ping_task = asyncio.create_task(self._ping_loop(ws))
                                 elif mtype == "rejected":
                                     rejected = True
+                                    rejected_reason = str(payload.get("reason") or "declined")
+                                    rejected_message = str(payload.get("message") or "")
+                                    close_reason = rejected_reason
                                     self._want_connected = False
+                                    logger.info(
+                                        "Stream rejected: target=%s:%d req=%s session=%s reason=%s msg=%r",
+                                        host,
+                                        port,
+                                        request_id,
+                                        self._active_session_id or "-",
+                                        rejected_reason,
+                                        rejected_message,
+                                    )
                                     break
                                 continue
 
@@ -619,6 +798,8 @@ class ViewerCore:
                                     continue
 
                                 if hdr.msg_type == MessageType.VIDEO_FRAME and frame.payload:
+                                    if my_gen != self._session_gen or not self._want_connected:
+                                        break
                                     frame_times.append(now_mono)
                                     byte_samples.append((now_mono, len(raw)))
                                     cutoff = now_mono - 1.0
@@ -670,28 +851,53 @@ class ViewerCore:
                                         self._emit_state()
                                         last_ui_push = now_mono
                             elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                                close_reason = "unexpected_close"
                                 break
 
             except asyncio.CancelledError:
+                close_reason = "cancel"
+                logger.info("Stream task cancelled: req=%s session=%s gen=%d", request_id, self._active_session_id or "-", my_gen)
                 raise
             except aiohttp.WSServerHandshakeError as exc:
+                close_reason = "http_error"
                 err = (
-                    "Ошибка авторизации — проверьте общий секретный ключ на обоих устройствах."
+                    "Ошибка авторизации — проверьте настройки доступа на принимающем ПК."
                     if exc.status == 401
                     else f"Ошибка подключения (HTTP {exc.status})"
                 )
-                with self._state_lock:
-                    self._state.status = "error"
-                    self._state.error_message = err
-                self._emit_state()
                 self._want_connected = False
+                self._clear_session_and_emit(status="error", message=err, keep_peer_name=True)
                 break
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                close_reason = "network_loss"
+                logger.info(
+                    "Stream network error: target=%s:%d req=%s session=%s approved=%s err=%s",
+                    host,
+                    port,
+                    request_id,
+                    self._active_session_id or "-",
+                    was_approved,
+                    exc,
+                )
+                if not was_approved and my_gen == self._session_gen and self._want_connected:
+                    self._want_connected = False
+                    self._clear_session_and_emit(
+                        status="error",
+                        message=f"Не удалось подключиться: {exc}",
+                        keep_peer_name=True,
+                    )
+                    break
             except Exception as exc:
-                if self._want_connected:
-                    with self._state_lock:
-                        self._state.status = "connecting"
-                        self._state.error_message = f"Переподключение… ({exc})"
-                    self._emit_state()
+                close_reason = "network_loss"
+                logger.warning("Unexpected stream error (req=%s approved=%s): %s", request_id, was_approved, exc)
+                if not was_approved and my_gen == self._session_gen and self._want_connected:
+                    self._want_connected = False
+                    self._clear_session_and_emit(
+                        status="error",
+                        message=f"Ошибка подключения: {exc}",
+                        keep_peer_name=True,
+                    )
+                    break
             finally:
                 if ping_task is not None:
                     ping_task.cancel()
@@ -702,24 +908,94 @@ class ViewerCore:
                 if self._remote_ws is not None:
                     self._remote_ws = None
 
-            if rejected or not self._want_connected:
+            if rejected:
+                if my_gen == self._session_gen:
+                    if rejected_reason == "superseded":
+                        pass
+                    elif rejected_reason == "host_disconnect":
+                        self._clear_session_and_emit(
+                            status="ended",
+                            message=rejected_message or "Сессия завершена принимающим компьютером.",
+                            keep_peer_name=True,
+                        )
+                    elif rejected_reason == "blocked":
+                        self._clear_session_and_emit(
+                            status="error",
+                            message=rejected_message or "Устройство заблокировано принимающим компьютером.",
+                            keep_peer_name=True,
+                        )
+                    elif rejected_reason in ("declined", "approval_timeout"):
+                        self._clear_session_and_emit(
+                            status="ended",
+                            message=rejected_message or "Запрос на подключение отклонён.",
+                            keep_peer_name=True,
+                        )
+                    else:
+                        self._clear_session_and_emit(
+                            status="ended",
+                            message=rejected_message or "Подключение завершено.",
+                            keep_peer_name=True,
+                        )
+                self._active_session_id = ""
                 break
 
-            # Auto-reconnect seamlessly on drops (if trusted on host, resumes without prompt!).
+            if not should_auto_reconnect(
+                want_connected=self._want_connected,
+                was_approved=was_approved,
+                rejected=rejected,
+                disconnect_reason=close_reason,
+                gen=my_gen,
+                current_gen=self._session_gen,
+            ):
+                logger.info(
+                    "Not reconnecting: target=%s:%d req=%s session=%s reason=%s approved=%s want=%s gen=%d/%d",
+                    host,
+                    port,
+                    request_id,
+                    self._active_session_id or "-",
+                    close_reason,
+                    was_approved,
+                    self._want_connected,
+                    my_gen,
+                    self._session_gen,
+                )
+                self._want_connected = False
+                if my_gen == self._session_gen:
+                    if not was_approved and close_reason in ("unexpected_close", "network_loss"):
+                        self._clear_session_and_emit(
+                            status="ended",
+                            message="Подключение закрыто до подтверждения.",
+                            keep_peer_name=True,
+                        )
+                    elif self._state.status not in ("error", "ended"):
+                        self._clear_session_and_emit(status="disconnected", message="", keep_peer_name=False)
+                self._active_session_id = ""
+                break
+
+            # Only transient drops of an already-approved session auto-reconnect.
             reconnect_attempt += 1
+            prev_close_reason = close_reason
+            next_reason = "reconnect"
             delay = min(4.0, 1.0 + reconnect_attempt * 0.5)
-            with self._state_lock:
-                if self._state.status != "error":
-                    self._state.status = "connecting"
-                    self._state.fps = 0.0
-            self._emit_state()
+            logger.info(
+                "Scheduling reconnect #%d in %.1fs (target=%s:%d session=%s prev_reason=%s gen=%d)",
+                reconnect_attempt,
+                delay,
+                host,
+                port,
+                self._active_session_id or "-",
+                prev_close_reason,
+                my_gen,
+            )
+            self._clear_session_and_emit(
+                status="connecting",
+                message="Восстановление связи…",
+                keep_peer_name=True,
+            )
             await asyncio.sleep(delay)
 
-        if not rejected and not self._want_connected and self._state.status != "error":
-            with self._state_lock:
-                self._state.status = "disconnected"
-                self._state.fps = 0.0
-            self._emit_state()
+        if my_gen == self._session_gen and not self._want_connected and self._state.status not in ("error", "ended", "disconnected"):
+            self._clear_session_and_emit(status="disconnected", message="", keep_peer_name=False)
 
     async def _ping_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         try:
@@ -744,11 +1020,11 @@ class ViewerCore:
         *,
         client_priv: Any = None,
         cipher_box: dict[str, Any] | None = None,
-    ) -> str:
+    ) -> tuple[str, dict[str, Any]]:
         try:
             msg = decode_control_message(raw_text)
         except ProtocolError:
-            return ""
+            return "", {}
         mtype = str(msg["type"])
         if mtype == "awaiting_approval":
             with self._state_lock:
@@ -757,11 +1033,8 @@ class ViewerCore:
                 self._state.error_message = ""
             self._emit_state()
         elif mtype == "rejected":
-            with self._state_lock:
-                self._state.status = "error"
-                self._state.error_message = str(msg.get("message") or "Подключение отклонено.")
-                self._state.fps = 0.0
-            self._emit_state()
+            # Final status/clear is applied in _stream_loop based on reason.
+            pass
         elif mtype == "welcome":
             if cipher_box is not None and client_priv is not None and msg.get("server_pub"):
                 try:
@@ -771,7 +1044,7 @@ class ViewerCore:
                         self._state.status = "error"
                         self._state.error_message = f"Ошибка шифрования сессии: {exc}"
                     self._emit_state()
-                    return mtype
+                    return mtype, msg
             elif cipher_box is not None and msg.get("encrypted"):
                 cipher_box["cipher"] = self._security.create_cipher()
 
@@ -810,7 +1083,7 @@ class ViewerCore:
             with self._state_lock:
                 self._state.error_message = str(msg.get("message") or msg.get("code") or "Ошибка сервера")
             self._emit_state()
-        return mtype
+        return mtype, msg
 
 
 class ViewerJsApi:
@@ -834,7 +1107,7 @@ class ViewerJsApi:
         return {"ok": True}
 
     def disconnect(self) -> dict[str, Any]:
-        self._manager.core.disconnect()
+        self._manager.core.disconnect(reason="client_disconnect")
         return {"ok": True}
 
     def toggle_pause(self) -> dict[str, Any]:
@@ -1130,24 +1403,40 @@ class ViewerWindowManager:
         self.connect("127.0.0.1", port, is_self_view=True)
 
     def show(self) -> None:
+        """Reveal the window WITHOUT auto-connecting to any previous device."""
         win = self._viewer_window
         if win is not None:
             try:
                 win.show()
             except Exception as exc:
                 logger.debug("viewer.show() error: %s", exc)
-        was_visible = self._visible
         self._visible = True
         self._perm_watcher.check_once(force_emit=True)
-        if not was_visible and self._last_target is not None:
-            host, port, is_self = self._last_target
-            self.core.connect(host, port, is_self_view=is_self)
+
+    def activate_window(self) -> None:
+        """Show and bring the main window to the front (single-instance / launch)."""
+        self.show()
+        if sys.platform == "darwin":
+            try:
+                import AppKit  # type: ignore[import-not-found]
+
+                def _bring_to_front() -> None:
+                    AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+
+                try:
+                    from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+
+                    AppHelper.callAfter(_bring_to_front)
+                except Exception:
+                    _bring_to_front()
+            except Exception as exc:
+                logger.debug("macOS activateIgnoringOtherApps_ failed: %s", exc)
 
     def hide(self) -> None:
         """Immediately hide window and close remote stream (0% traffic/CPU in idle)."""
         self._visible = False
         self._perm_watcher.stop_polling()
-        self.core.disconnect()
+        self.core.disconnect(reason="window_hidden")
         win = self._viewer_window
         if win is not None:
             try:
@@ -1227,7 +1516,7 @@ class ViewerWindowManager:
     def request_quit(self) -> None:
         self._quitting = True
         self._perm_watcher.stop_polling()
-        self.core.disconnect()
+        self.core.disconnect(reason="app_quit")
         if self._on_quit is not None:
             self._on_quit()
         # Run destroy asynchronously with a short failsafe so JS API returns cleanly
@@ -1294,10 +1583,13 @@ class ViewerWindowManager:
         def _after_start() -> None:
             if sys.platform == "darwin":
                 set_macos_accessory_policy()
+            if self._start_visible:
+                self.activate_window()
             self._perm_watcher.start_initial_checks()
+            # Only auto-connect when explicitly launched with --self-view or --target.
             if self._start_visible and self._initial_target is not None:
                 host, port, is_self = self._initial_target
-                self.core.connect(host, port, is_self_view=is_self)
+                self.core.connect(host, port, is_self_view=is_self, reason="cli_target")
             if on_ready is not None:
                 on_ready()
 
@@ -1324,6 +1616,13 @@ def _macos_viewer_worker(
 ) -> None:
     """Entry point for the spawned pywebview process on macOS."""
     setup_logging(debug=debug, debug_perf=debug_perf)
+    logger.info(
+        "macOS viewer worker started: pid=%d ppid=%d expected_parent=%d start_visible=%s",
+        os.getpid(),
+        os.getppid(),
+        parent_pid,
+        start_visible,
+    )
     set_macos_accessory_policy()
     cfg = load_config(config_path)
 
@@ -1352,10 +1651,46 @@ def _macos_viewer_worker(
     )
 
     stop_poll = threading.Event()
+    exit_once = threading.Lock()
+    exiting = False
+
+    def _shutdown_child(reason: str) -> None:
+        nonlocal exiting
+        with exit_once:
+            if exiting:
+                return
+            exiting = True
+        logger.info("macOS viewer worker shutting down: pid=%d reason=%s", os.getpid(), reason)
+        stop_poll.set()
+        manager._quitting = True
+        guard = threading.Timer(0.8, lambda: os._exit(0))
+        guard.daemon = True
+        guard.start()
+        try:
+            manager.destroy_windows()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _on_child_signal(signum: int, _frame: Any) -> None:
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        threading.Thread(target=_shutdown_child, args=(f"signal:{sig_name}",), daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_child_signal)
+        except Exception:
+            pass
 
     def _poll_commands() -> None:
         nonlocal server_port
         while not stop_poll.is_set():
+            if not is_parent_alive(parent_pid):
+                _shutdown_child("parent_exited")
+                return
             try:
                 cmd, payload = cmd_queue.get(timeout=0.15)
             except stdlib_queue.Empty:
@@ -1365,6 +1700,8 @@ def _macos_viewer_worker(
 
             if cmd == "show":
                 manager.show()
+            elif cmd == "activate":
+                manager.activate_window()
             elif cmd == "hide":
                 manager.hide()
             elif cmd == "toggle":
@@ -1387,10 +1724,8 @@ def _macos_viewer_worker(
             elif cmd == "update_state":
                 manager.set_update_result(payload)
             elif cmd == "quit":
-                manager._quitting = True
-                threading.Timer(0.5, lambda: os._exit(0)).start()
-                manager.destroy_windows()
-                os._exit(0)
+                _shutdown_child("cmd_quit")
+                return
 
     poll_thread = threading.Thread(target=_poll_commands, daemon=True)
     poll_thread.start()
@@ -1486,6 +1821,9 @@ class MacOSViewerProxy:
 
     def show(self) -> None:
         self._send("show")
+
+    def activate_window(self) -> None:
+        self._send("activate")
 
     def hide(self) -> None:
         self._send("hide")

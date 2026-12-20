@@ -512,7 +512,12 @@ def _macos_updater_log_path() -> Path:
 
 
 def _build_macos_update_script(wait_pids: list[int]) -> str:
-    """Build detached macOS shell script that waits for PIDs, replaces .app, resets TCC, relaunches."""
+    """Build detached macOS shell script that waits for PIDs, replaces .app, relaunches.
+
+    Does NOT unconditionally reset TCC ScreenCapture permissions so updates
+    preserve already-granted access whenever macOS allows it; users can still
+    trigger an explicit reset via the "Сбросить и открыть" banner button.
+    """
     pid_list = " ".join(str(int(p)) for p in wait_pids if int(p) > 0)
     return (
         'old_app="$1"; new_app="$2"; mount="$3"; bundle_id="$4"; log_file="$5"; '
@@ -534,8 +539,6 @@ def _build_macos_update_script(wait_pids: list[int]) -> str:
         '  exit 1; '
         'fi; '
         'hdiutil detach "$mount" -quiet || true; '
-        'tccutil reset ScreenCapture "$bundle_id" >/dev/null 2>&1 || true; '
-        'tccutil reset Accessibility "$bundle_id" >/dev/null 2>&1 || true; '
         'open -n "$old_app"; '
         'echo "Launched updated bundle: $old_app"'
     )

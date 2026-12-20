@@ -54,18 +54,63 @@ class PeerInfo:
         return data
 
 
+def _is_virtual_or_link_local(ip: str) -> bool:
+    """Identify loopback, link-local, and TUN/VPN/benchmark virtual IPv4 subnets."""
+    if ip.startswith("127.") or ip.startswith("169.254.") or ip.startswith("0."):
+        return True
+    # 198.18.0.0/15 is commonly used by fake-IP / TUN VPN adapters (Clash/Mihomo/Surge).
+    if ip.startswith("198.18.") or ip.startswith("198.19."):
+        return True
+    return False
+
+
+def _ip_priority(ip: str, local_ips: list[str] | None = None) -> tuple[int, int]:
+    """Rank candidate IPv4 addresses (lower is better)."""
+    if _is_virtual_or_link_local(ip):
+        return (4, 0)
+    # Prefer addresses sharing a /24 subnet with this host's local LAN IP.
+    if local_ips:
+        parts = ip.split(".")
+        if len(parts) == 4:
+            prefix24 = ".".join(parts[:3]) + "."
+            for lip in local_ips:
+                if not _is_virtual_or_link_local(lip) and lip.startswith(prefix24):
+                    return (0, 0)
+    if ip.startswith("192.168."):
+        return (1, 0)
+    if ip.startswith("10."):
+        return (2, 0)
+    # 172.16.0.0/12 often includes Hyper-V / WSL2 / Docker virtual bridges (e.g. 172.21.16.1).
+    if ip.startswith("172."):
+        parts = ip.split(".")
+        if len(parts) == 4 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return (3, 0)
+    return (2, 1)
+
+
+def select_best_ipv4(addresses: list[str] | tuple[str, ...], *, local_ips: list[str] | None = None) -> str:
+    """Choose the best LAN IPv4 address from mDNS candidates."""
+    if not addresses:
+        return ""
+    if local_ips is None:
+        local_ips = get_local_lan_ips()
+    return min(addresses, key=lambda ip: _ip_priority(ip, local_ips))
+
+
 def get_local_lan_ips() -> list[str]:
-    """Return non-loopback local IPv4 addresses suitable for LAN mDNS advertisement."""
-    ips: list[str] = []
+    """Return prioritized non-loopback local IPv4 addresses (filtering virtual/VPN adapters)."""
+    raw_ips: list[str] = []
 
     # Primary routing interface trick (no packet is actually sent over UDP connect).
+    primary_ip = ""
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.connect(("10.255.255.255", 1))
-            primary_ip = sock.getsockname()[0]
-            if primary_ip and not primary_ip.startswith("127."):
-                ips.append(primary_ip)
+            cand = sock.getsockname()[0]
+            if cand and not _is_virtual_or_link_local(cand):
+                primary_ip = cand
+                raw_ips.append(cand)
         finally:
             sock.close()
     except OSError:
@@ -74,12 +119,19 @@ def get_local_lan_ips() -> list[str]:
     try:
         for res in socket.getaddrinfo(socket.gethostname(), None, family=socket.AF_INET):
             ip = res[4][0]
-            if ip and not ip.startswith("127.") and ip not in ips:
-                ips.append(ip)
+            if ip and not _is_virtual_or_link_local(ip) and ip not in raw_ips:
+                raw_ips.append(ip)
     except OSError:
         pass
 
-    return ips or ["127.0.0.1"]
+    if not raw_ips:
+        return ["127.0.0.1"]
+
+    # Prefer the OS primary routing interface; drop 172.16-31 bridges if a real LAN IP exists.
+    real_lan = [ip for ip in raw_ips if _ip_priority(ip)[0] <= 2]
+    chosen = real_lan if real_lan else raw_ips
+    chosen.sort(key=lambda ip: (0 if ip == primary_ip else 1, _ip_priority(ip)))
+    return chosen
 
 
 def _sanitize_service_label(name: str, device_id: str) -> str:
@@ -240,10 +292,14 @@ class ScreenPeekDiscovery:
         if not addresses:
             return
 
+        best_host = select_best_ipv4(addresses)
+        if len(addresses) > 1:
+            logger.debug("mDNS peer %s advertised %s -> selected %s", name, addresses, best_host)
+
         peer = PeerInfo(
             device_id=peer_id or name,
             device_name=_prop(b"name", name.split(".")[0]),
-            host=addresses[0],
+            host=best_host,
             port=int(info.port),
             platform=_prop(b"plat"),
             version=_prop(b"ver"),

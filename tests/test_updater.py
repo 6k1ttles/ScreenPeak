@@ -136,7 +136,7 @@ class TestUpdaterPure(unittest.TestCase):
         )
         self.assertEqual(_parse_hdiutil_mount_point(sample_plist), Path("/Volumes/ScreenPeek"))
 
-    def test_macos_update_script_resets_screen_capture_tcc(self) -> None:
+    def test_macos_update_script_preserves_screen_capture_tcc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app_dir = Path(tmp) / "ScreenPeek.app"
             exe = app_dir / "Contents" / "MacOS" / "ScreenPeek"
@@ -180,7 +180,9 @@ class TestUpdaterPure(unittest.TestCase):
             self.assertIn('while kill -0 "$pid"', script)
             self.assertIn('rm -rf "$old_app" && ditto "$new_app" "$old_app"', script)
             self.assertIn('hdiutil detach "$mount" -quiet', script)
-            self.assertIn('tccutil reset ScreenCapture "$bundle_id"', script)
+            # v0.1.7: updater must NOT unconditionally wipe granted TCC permissions.
+            self.assertNotIn("tccutil reset ScreenCapture", script)
+            self.assertNotIn("tccutil reset Accessibility", script)
             self.assertIn('open -n "$old_app"', script)
             self.assertEqual(cmd_args[7], "com.6k1ttles.screenpeek")
             self.assertEqual(cmd_args[8], str(updater_log))
