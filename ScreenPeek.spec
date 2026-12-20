@@ -41,6 +41,7 @@ datas = [
 ]
 datas += _safe_data_files("webview")
 datas += _safe_data_files("simplejpeg")
+datas += _safe_data_files("certifi")
 
 binaries = []
 binaries += _safe_dynamic_libs("simplejpeg")
@@ -59,6 +60,7 @@ hiddenimports = [
     "cryptography.hazmat.primitives.ciphers.aead",
     "cryptography.hazmat.primitives.kdf.hkdf",
     "cryptography.hazmat.backends.openssl",
+    "certifi",
     "pynput",
     "mss",
     "aiohttp",

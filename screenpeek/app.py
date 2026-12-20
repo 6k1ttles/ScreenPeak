@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .config import (
     ScreenPeekConfig,
     default_config_path,
@@ -20,6 +21,7 @@ from .config import (
 from .discovery import PeerInfo, ScreenPeekDiscovery
 from .server import ScreenPeekServer
 from .tray import TrayManager, set_macos_accessory_policy
+from .updater import check_latest_release_sync
 from .viewer import MacOSViewerProxy, ViewerWindowManager
 
 logger = logging.getLogger(__name__)
@@ -153,6 +155,7 @@ class ScreenPeekApp:
         self._hotkey: GlobalHotkeyListener | None = None
         self._tray: TrayManager | None = None
         self._viewer: ViewerWindowManager | MacOSViewerProxy | None = None
+        self._update_timer: threading.Timer | None = None
         self._shutdown_event = threading.Event()
         self._stopped = False
 
@@ -260,11 +263,36 @@ class ScreenPeekApp:
         if self._viewer is not None:
             self._viewer.open_settings()
 
+    def _schedule_startup_update_check(self, delay_sec: float = 5.0) -> None:
+        """Run one quiet update check shortly after launch and notify via tray if newer."""
+
+        def _worker() -> None:
+            if self._shutdown_event.is_set():
+                return
+            result = check_latest_release_sync(current_version=__version__)
+            if self._shutdown_event.is_set():
+                return
+            if self._viewer is not None:
+                self._viewer.set_update_result(result)
+            if result.ok and result.update_available and result.release is not None:
+                ver = result.release.display_version
+                logger.info("Update available: %s (current v%s)", ver, __version__)
+                if self._tray is not None:
+                    self._tray.notify_update(ver)
+
+        timer = threading.Timer(delay_sec, _worker)
+        timer.daemon = True
+        self._update_timer = timer
+        timer.start()
+
     def request_shutdown(self) -> None:
         if self._stopped:
             return
         self._stopped = True
         self._shutdown_event.set()
+        if self._update_timer is not None:
+            self._update_timer.cancel()
+            self._update_timer = None
         if self._hotkey is not None:
             self._hotkey.stop()
         if self._discovery is not None:
@@ -335,6 +363,7 @@ class ScreenPeekApp:
             proxy.start()
             if self._discovery is not None:
                 proxy.update_peers(self._discovery.list_peers())
+            self._schedule_startup_update_check()
             try:
                 self._tray.run_blocking()
             finally:
@@ -361,6 +390,7 @@ class ScreenPeekApp:
         def _on_ready() -> None:
             if self._discovery is not None:
                 manager.update_peers(self._discovery.list_peers())
+            self._schedule_startup_update_check()
 
         try:
             manager.run_blocking(on_ready=_on_ready)

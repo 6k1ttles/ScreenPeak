@@ -26,8 +26,18 @@
   const peersBox = $("peers-box");
   const connectHost = $("connect-host");
   const toast = $("toast");
+  const btnVersion = $("btn-version");
+  const versionLabel = $("version-label");
+  const updateIndicator = $("update-indicator");
+  const updateBanner = $("update-banner");
+  const updateTitle = $("update-title");
+  const updateAsset = $("update-asset");
+  const btnDoUpdate = $("btn-do-update");
 
   let myFingerprint = "";
+  let currentVersion = "0.1.0";
+  let checkingUpdate = false;
+  let installingUpdate = false;
 
   function api() {
     return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
@@ -70,7 +80,45 @@
     if (cfg.last_target && !connectHost.value) {
       connectHost.value = cfg.last_target;
     }
+    if (cfg.version) {
+      currentVersion = cfg.version;
+      versionLabel.textContent = `v${currentVersion}`;
+    }
+    if (cfg.update_state) {
+      applyUpdateState(cfg.update_state, false);
+    }
     syncLabels();
+  }
+
+  function applyUpdateState(state, showFeedback) {
+    if (!state) return;
+    if (state.current_version) {
+      currentVersion = state.current_version;
+      versionLabel.textContent = `v${currentVersion}`;
+    }
+    const available = Boolean(state.ok && state.update_available && state.release);
+    updateIndicator.classList.toggle("hidden", !available);
+    updateBanner.classList.toggle("hidden", !available);
+
+    if (available) {
+      const rel = state.release;
+      const ver = rel.display_version || rel.tag_name || "";
+      updateTitle.textContent = `Доступна версия ${ver}`;
+      updateAsset.textContent = rel.asset && rel.asset.name
+        ? rel.asset.name
+        : "Откроется страница релиза в браузере";
+      if (showFeedback) {
+        showToast(`Найдено обновление ${ver}`);
+      }
+      return;
+    }
+
+    if (!showFeedback) return;
+    if (!state.ok) {
+      showToast(state.error || "Ошибка проверки обновлений", true);
+    } else {
+      showToast(`У вас актуальная версия v${currentVersion}`);
+    }
   }
 
   function renderPeers(peers) {
@@ -206,6 +254,60 @@
   $("btn-close").addEventListener("click", () => {
     const a = api();
     if (a) a.close_settings();
+  });
+
+  btnVersion.addEventListener("click", () => {
+    const a = api();
+    if (!a || checkingUpdate || installingUpdate) return;
+    checkingUpdate = true;
+    btnVersion.disabled = true;
+    showToast("Проверка обновлений…");
+    a.check_for_updates()
+      .then((res) => applyUpdateState(res, true))
+      .catch((err) => showToast(`Ошибка проверки: ${err}`, true))
+      .finally(() => {
+        checkingUpdate = false;
+        btnVersion.disabled = false;
+      });
+  });
+
+  btnDoUpdate.addEventListener("click", () => {
+    const a = api();
+    if (!a || installingUpdate) return;
+    installingUpdate = true;
+    btnDoUpdate.disabled = true;
+    btnDoUpdate.textContent = "Загрузка…";
+    a.install_update()
+      .then((res) => {
+        if (res && res.ok) {
+          if (res.mode === "restart") {
+            showToast("Установка… приложение перезапустится");
+          } else {
+            showToast(res.message || "Готово");
+            installingUpdate = false;
+            btnDoUpdate.disabled = false;
+            btnDoUpdate.textContent = "Обновить";
+          }
+        } else {
+          showToast((res && res.error) || "Ошибка обновления", true);
+          installingUpdate = false;
+          btnDoUpdate.disabled = false;
+          btnDoUpdate.textContent = "Обновить";
+        }
+      })
+      .catch((err) => {
+        showToast(`Ошибка обновления: ${err}`, true);
+        installingUpdate = false;
+        btnDoUpdate.disabled = false;
+        btnDoUpdate.textContent = "Обновить";
+      });
+  });
+
+  window.addEventListener("focus", () => {
+    const a = api();
+    if (a && typeof a.get_update_state === "function") {
+      a.get_update_state().then((st) => applyUpdateState(st, false)).catch(() => {});
+    }
   });
 
   window.addEventListener("pywebviewready", loadAll);

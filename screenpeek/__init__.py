@@ -6,3 +6,6 @@ __app_name__ = "ScreenPeek"
 __version__ = "0.1.0"
 __protocol_version__ = 1
 __service_type__ = "_screenpeek._tcp.local."
+__github_owner__ = "6k1ttles"
+__github_repo__ = "ScreenPeak"
+__bundle_id__ = "com.6k1ttles.screenpeek"

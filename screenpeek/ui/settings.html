@@ -105,8 +105,21 @@
       </div>
     </section>
 
+    <section id="update-banner" class="update-banner hidden">
+      <div class="update-info">
+        <div id="update-title" class="update-title">Доступно обновление</div>
+        <div id="update-asset" class="update-asset"></div>
+      </div>
+      <button id="btn-do-update" type="button" class="btn-sm btn-accent">Обновить</button>
+    </section>
+
     <footer class="footer">
-      <span id="toast" class="toast"></span>
+      <div class="footer-left">
+        <button id="btn-version" type="button" class="version-btn" title="Проверить обновления">
+          <span id="version-label">v0.1.0</span><span id="update-indicator" class="update-indicator hidden"> · ↑</span>
+        </button>
+        <span id="toast" class="toast"></span>
+      </div>
       <div class="footer-actions">
         <button id="btn-close" type="button" class="btn-sm">Close</button>
         <button id="btn-save" type="button" class="btn-sm btn-accent">Save &amp; Apply</button>

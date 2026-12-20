@@ -36,6 +36,7 @@ from typing import Any, Callable
 import aiohttp
 from aiohttp import WSMsgType, web
 
+from . import __version__
 from .config import (
     ScreenPeekConfig,
     format_hotkey_display,
@@ -53,6 +54,12 @@ from .protocol import (
     encode_control_message,
 )
 from .tray import set_macos_accessory_policy
+from .updater import (
+    ReleaseInfo,
+    UpdateCheckResult,
+    check_latest_release_sync,
+    download_and_apply_update_sync,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -817,6 +824,15 @@ class ViewerJsApi:
         self._manager.request_quit()
         return {"ok": True}
 
+    def get_update_state(self) -> dict[str, Any]:
+        return self._manager.get_update_state()
+
+    def check_for_updates(self) -> dict[str, Any]:
+        return self._manager.check_for_updates()
+
+    def install_update(self) -> dict[str, Any]:
+        return self._manager.install_update()
+
 
 class ViewerWindowManager:
     """Owns the pywebview viewer window, compact settings window, and ViewerCore."""
@@ -853,6 +869,15 @@ class ViewerWindowManager:
         self._last_target: tuple[str, int, bool] | None = initial_target
         self._webview_mod: Any = None
         self._settings_lock = threading.Lock()
+        self._latest_release: ReleaseInfo | None = None
+        self._last_update_state: dict[str, Any] = {
+            "ok": True,
+            "current_version": __version__,
+            "update_available": False,
+            "release": None,
+            "error": "",
+        }
+        self._update_lock = threading.Lock()
 
     @property
     def visible(self) -> bool:
@@ -863,7 +888,56 @@ class ViewerWindowManager:
         data["hotkey_display"] = format_hotkey_display(self._config.hotkey)
         data["fingerprint"] = self.core._security.fingerprint
         data["platform"] = sys.platform
+        data["version"] = __version__
+        data["update_state"] = self.get_update_state()
         return data
+
+    def get_update_state(self) -> dict[str, Any]:
+        with self._update_lock:
+            return dict(self._last_update_state)
+
+    def set_update_result(self, result: UpdateCheckResult | dict[str, Any]) -> None:
+        payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        with self._update_lock:
+            self._last_update_state = payload
+            if isinstance(result, UpdateCheckResult) and result.release is not None and result.update_available:
+                self._latest_release = result.release
+            elif isinstance(result, dict):
+                rel = result.get("release")
+                if rel and result.get("update_available"):
+                    from .updater import ReleaseAsset
+
+                    asset_raw = rel.get("asset")
+                    asset = ReleaseAsset(**asset_raw) if isinstance(asset_raw, dict) else None
+                    self._latest_release = ReleaseInfo(
+                        tag_name=str(rel.get("tag_name") or ""),
+                        version=tuple(int(x) for x in (rel.get("version") or ())),
+                        name=str(rel.get("name") or ""),
+                        html_url=str(rel.get("html_url") or ""),
+                        asset=asset,
+                    )
+
+    def check_for_updates(self) -> dict[str, Any]:
+        result = check_latest_release_sync(current_version=__version__)
+        self.set_update_result(result)
+        return result.to_dict()
+
+    def install_update(self) -> dict[str, Any]:
+        with self._update_lock:
+            release = self._latest_release
+        if release is None:
+            check = check_latest_release_sync(current_version=__version__)
+            self.set_update_result(check)
+            if not check.ok:
+                return {"ok": False, "error": check.error}
+            if not check.update_available or check.release is None:
+                return {"ok": False, "error": f"У вас актуальная версия v{__version__}"}
+            release = check.release
+        return download_and_apply_update_sync(
+            release,
+            current_version=__version__,
+            on_quit=self.request_quit,
+        )
 
     def apply_config_patch(self, patch: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -1128,6 +1202,8 @@ def _macos_viewer_worker(
                 manager.update_peers(payload)
             elif cmd == "config":
                 manager.update_config(ScreenPeekConfig.from_dict(payload))
+            elif cmd == "update_state":
+                manager.set_update_result(payload)
             elif cmd == "quit":
                 manager.destroy_windows()
                 break
@@ -1242,6 +1318,10 @@ class MacOSViewerProxy:
 
     def update_config(self, config: ScreenPeekConfig) -> None:
         self._send("config", config.to_dict())
+
+    def set_update_result(self, result: Any) -> None:
+        payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        self._send("update_state", payload)
 
     def stop(self) -> None:
         self._evt_stop.set()

@@ -122,6 +122,7 @@ class TrayManager:
 
         self._peers: list[PeerInfo] = []
         self._status_text = f"Ready · port {server_port}"
+        self._available_update: str = ""
         self._icon: object | None = None
         self._thread: threading.Thread | None = None
 
@@ -161,7 +162,7 @@ class TrayManager:
         else:
             peer_items.append(MenuItem("No LAN peers found yet", None, enabled=False))
 
-        return Menu(
+        menu_items: list[object] = [
             MenuItem(
                 f"Show / Hide Viewer ({hotkey_label})",
                 self._make_action(self._on_toggle_viewer),
@@ -172,9 +173,21 @@ class TrayManager:
             Menu.SEPARATOR,
             MenuItem(self._status_text, None, enabled=False),
             MenuItem("Settings…", self._make_action(self._on_open_settings)),
-            Menu.SEPARATOR,
-            MenuItem("Quit ScreenPeek", self._make_action(self._on_quit)),
+        ]
+        if self._available_update:
+            menu_items.append(
+                MenuItem(
+                    f"Доступно обновление {self._available_update} ↑",
+                    self._make_action(self._on_open_settings),
+                )
+            )
+        menu_items.extend(
+            [
+                Menu.SEPARATOR,
+                MenuItem("Quit ScreenPeek", self._make_action(self._on_quit)),
+            ]
         )
+        return Menu(*menu_items)
 
     def _create_icon(self) -> object:
         assert pystray is not None
@@ -203,6 +216,20 @@ class TrayManager:
             except Exception:
                 pass
         self._refresh_menu()
+
+    def notify_update(self, version_label: str) -> None:
+        """Show a tray notification and menu item when a newer release is available."""
+        self._available_update = version_label
+        self._refresh_menu()
+        icon = self._icon
+        if icon is not None:
+            try:
+                icon.notify(  # type: ignore[attr-defined]
+                    f"Вышла новая версия {version_label}. Откройте Settings, чтобы обновиться.",
+                    "ScreenPeek — доступно обновление",
+                )
+            except Exception:
+                logger.debug("Tray notification unavailable", exc_info=True)
 
     def _refresh_menu(self) -> None:
         icon = self._icon
