@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScreenPeek</title>
+  <link rel="stylesheet" href="viewer.css" />
+</head>
+<body>
+  <div id="shell" class="shell">
+    <div id="card" class="card">
+      <!-- Draggable video surface -->
+      <div class="stage pywebview-drag-region" id="stage">
+        <canvas id="screen" class="screen-canvas"></canvas>
+
+        <!-- Empty / connecting / error overlay -->
+        <div id="overlay" class="overlay visible">
+          <div class="overlay-card">
+            <div class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" width="32" height="32">
+                <rect x="2" y="2" width="28" height="28" rx="8" fill="#111827" stroke="#38bdf8" stroke-width="2" />
+                <path d="M7 16c2.6-4.2 5.6-6 9-6s6.4 1.8 9 6c-2.6 4.2-5.6 6-9 6s-6.4-1.8-9-6z" fill="none" stroke="#f8fafc" stroke-width="2" />
+                <circle cx="16" cy="16" r="3.6" fill="#38bdf8" />
+                <circle cx="16" cy="16" r="1.6" fill="#0f172a" />
+              </svg>
+            </div>
+            <div id="overlay-title" class="overlay-title">ScreenPeek</div>
+            <div id="overlay-message" class="overlay-message">Choose a device on your LAN or start Self-View to test locally.</div>
+
+            <div id="peer-list" class="peer-list"></div>
+
+            <form id="quick-connect-form" class="quick-connect">
+              <input id="manual-target" type="text" placeholder="192.168.1.42:47821" autocomplete="off" spellcheck="false" />
+              <button type="submit" class="btn btn-primary">Connect</button>
+            </form>
+
+            <div class="overlay-actions">
+              <button id="btn-self-view" type="button" class="btn btn-ghost">Self-View (This PC)</button>
+              <button id="btn-overlay-settings" type="button" class="btn btn-ghost">Settings</button>
+              <button id="btn-macos-perm" type="button" class="btn btn-warning hidden">Open Screen Recording Settings</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Hover-revealed top minimalist HUD -->
+        <header id="hud-top" class="hud-top pywebview-drag-region">
+          <div class="hud-group hud-left">
+            <span id="status-dot" class="status-dot dot-idle" title="Disconnected"></span>
+            <span id="peer-name" class="peer-name">ScreenPeek</span>
+            <span id="enc-badge" class="badge badge-enc hidden" title="AES-256-GCM Encrypted">AES</span>
+            <span id="static-badge" class="badge badge-static hidden" title="Screen unchanged (0 re-encode)">STATIC</span>
+          </div>
+
+          <div class="hud-group hud-metrics">
+            <span id="metric-fps" class="metric" title="Decoded FPS / Capture FPS">-- fps</span>
+            <span id="metric-ping" class="metric" title="WebSocket round-trip latency">-- ms</span>
+            <span id="metric-enc" class="metric" title="Server capture + encode time">enc --</span>
+            <span id="metric-res" class="metric metric-dim" title="Frame resolution">--</span>
+          </div>
+
+          <div class="hud-group hud-controls no-drag">
+            <select id="monitor-select" class="hud-select hidden" title="Select remote monitor"></select>
+            <button id="btn-pin" class="hud-btn" title="Pin stats HUD (always visible)" aria-label="Pin stats HUD" aria-pressed="false">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+                <path d="M5.5 2.5h5l-.8 4 2.1 2.2v1.1H4.2V8.7L6.3 6.5l-.8-4z" />
+                <path d="M8 9.8v4" />
+              </svg>
+            </button>
+            <button id="btn-fit" class="hud-btn" title="Fit window aspect ratio" aria-label="Fit aspect ratio">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" />
+              </svg>
+            </button>
+            <button id="btn-pause" class="hud-btn" title="Pause / Resume (Space)" aria-label="Pause or resume">
+              <svg id="icon-pause" viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <rect x="3" y="2.5" width="3.5" height="11" rx="1" />
+                <rect x="9.5" y="2.5" width="3.5" height="11" rx="1" />
+              </svg>
+              <svg id="icon-play" class="hidden" viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <path d="M4 2.5l9 5.5-9 5.5z" />
+              </svg>
+            </button>
+            <button id="btn-settings" class="hud-btn" title="Settings" aria-label="Settings">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4">
+                <circle cx="8" cy="8" r="2.3" />
+                <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+              </svg>
+            </button>
+            <button id="btn-close" class="hud-btn hud-btn-close" title="Hide viewer (Esc)" aria-label="Hide viewer">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7">
+                <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Compact corner stats pill: always visible when pinned -->
+        <div id="stats-pill" class="stats-pill no-drag hidden" title="Live stream stats (click pin button to toggle)">
+          <span id="pill-fps">-- fps</span>
+          <span class="pill-sep">|</span>
+          <span id="pill-ping">-- ms</span>
+          <span class="pill-sep">|</span>
+          <span id="pill-enc">ENC --</span>
+          <span class="pill-sep">|</span>
+          <span id="pill-backend" class="pill-backend">--</span>
+          <button id="btn-pill-pin" class="pill-pin-btn" title="Unpin / Pin stats HUD" aria-label="Toggle pinned HUD">
+            <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
+              <path d="M5.5 2h5l-.7 3.9 2 2.1v1.2H8.6V14H7.4V9.2H4.2V8l2-2.1L5.5 2z" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Hover-revealed subtle bottom hint -->
+        <footer id="hud-bottom" class="hud-bottom">
+          <span id="hint-hotkey" class="hint-chip">Esc to hide</span>
+          <span id="hint-extra" class="hint-chip hint-dim"></span>
+        </footer>
+
+        <!-- Bottom-right frameless resize grip -->
+        <div id="resize-grip" class="resize-grip no-drag" title="Drag to resize"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="viewer.js"></script>
+</body>
+</html>

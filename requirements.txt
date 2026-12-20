@@ -1,0 +1,29 @@
+# ScreenPeek v0.1 MVP dependencies
+
+# Core cross-platform stack
+aiohttp>=3.9.0
+zeroconf>=0.131.0
+pywebview>=5.0
+pystray>=0.19.5
+Pillow>=10.0.0
+cryptography>=42.0.0
+pynput>=1.7.6
+numpy>=1.26.0
+
+# Fast JPEG compression on LAN (automatically falls back to Pillow JPEG if unavailable)
+simplejpeg>=1.7.0
+
+# Cross-platform fallback capture (used on Windows if dxcam is unavailable)
+mss>=9.0.1
+
+# Windows fast capture (DXGI Desktop Duplication; uses output_color="BGRA" so OpenCV/cv2 is NOT required)
+dxcam>=0.0.5; sys_platform == "win32"
+
+# macOS native ScreenCaptureKit + AppKit accessory mode (no osascript / CGWindowListCreateImage)
+pyobjc-core>=10.0; sys_platform == "darwin"
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
+pyobjc-framework-CoreMedia>=10.0; sys_platform == "darwin"
+pyobjc-framework-CoreVideo>=10.0; sys_platform == "darwin"
+pyobjc-framework-libdispatch>=10.0; sys_platform == "darwin"
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+pyobjc-framework-ScreenCaptureKit>=10.0; sys_platform == "darwin"

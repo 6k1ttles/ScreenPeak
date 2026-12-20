@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScreenPeek Settings</title>
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div>
+        <h1>ScreenPeek</h1>
+        <p class="subtitle">Phase 1 MVP · LAN View-Only</p>
+      </div>
+      <span id="fp-badge" class="fp-badge" title="Shared key fingerprint">KEY --------</span>
+    </header>
+
+    <section class="section">
+      <h2>Device &amp; Security</h2>
+      <div class="field">
+        <label for="device_name">Device name</label>
+        <input id="device_name" type="text" maxlength="64" />
+      </div>
+      <div class="field">
+        <label for="shared_secret">Shared secret (must match both PCs)</label>
+        <div class="input-row">
+          <input id="shared_secret" type="password" autocomplete="off" spellcheck="false" />
+          <button id="btn-toggle-secret" type="button" class="btn-sm">Show</button>
+          <button id="btn-copy-secret" type="button" class="btn-sm">Copy</button>
+          <button id="btn-regen-secret" type="button" class="btn-sm">New</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="port">Server port</label>
+          <input id="port" type="number" min="1024" max="65535" />
+        </div>
+        <div class="field checkbox-stack">
+          <label class="checkbox"><input id="enable_encryption" type="checkbox" /> AES-256-GCM</label>
+          <label class="checkbox"><input id="enable_discovery" type="checkbox" /> mDNS Auto-Discovery</label>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>Stream Quality</h2>
+      <div class="field">
+        <label for="target_fps">Target FPS <span id="val-fps" class="val">30</span></label>
+        <input id="target_fps" type="range" min="1" max="60" step="1" />
+        <p class="hint">Максимум кадров/с (Save &amp; Apply обновляет лимит на лету без перезапуска). Для стабильных 60 FPS на 2K/4K снижайте Scale до 0.5–0.75.</p>
+      </div>
+      <div class="field">
+        <label for="jpeg_quality">JPEG Quality <span id="val-quality" class="val">80</span></label>
+        <input id="jpeg_quality" type="range" min="20" max="95" step="1" />
+        <p class="hint">Значение &gt;= 82 включает цветовую субдискретизацию 4:4:4 для максимально чёткого мелкого текста в коде (немного выше нагрузка и трафик).</p>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="scale">Frame scale</label>
+          <select id="scale">
+            <option value="1">100% (native crisp text)</option>
+            <option value="0.75">75%</option>
+            <option value="0.5">50%</option>
+            <option value="0.35">35%</option>
+          </select>
+          <p class="hint">Для маленького окна на 2K/4K мониторе оптимально 0.5–0.75.</p>
+        </div>
+        <div class="field">
+          <label for="selected_monitor">Default monitor index</label>
+          <input id="selected_monitor" type="number" min="0" max="31" />
+        </div>
+      </div>
+      <label class="checkbox"><input id="show_cursor" type="checkbox" /> Show remote cursor</label>
+    </section>
+
+    <section class="section">
+      <h2>Window &amp; Hotkey</h2>
+      <div class="field">
+        <label for="hotkey">Global toggle hotkey</label>
+        <input id="hotkey" type="text" placeholder="Ctrl+Alt+P or Cmd+Option+P" />
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="viewer_opacity">Opacity <span id="val-opacity" class="val">100%</span></label>
+          <input id="viewer_opacity" type="range" min="0.3" max="1" step="0.05" />
+        </div>
+        <div class="field">
+          <label for="window_corner_radius">Corner radius <span id="val-radius" class="val">14px</span></label>
+          <input id="window_corner_radius" type="range" min="0" max="28" step="1" />
+        </div>
+      </div>
+      <label class="checkbox"><input id="hud_pinned" type="checkbox" /> Закрепить плашку статистики в углу (FPS | ms | ENC | backend)</label>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>LAN Peers</h2>
+        <button id="btn-self" type="button" class="btn-sm">Self-View</button>
+      </div>
+      <div id="peers-box" class="peers-box">No peers discovered yet.</div>
+      <div class="input-row" style="margin-top: 8px;">
+        <input id="connect-host" type="text" placeholder="Manual host:port (e.g. 192.168.1.42:47821)" />
+        <button id="btn-connect" type="button" class="btn-sm btn-accent">Connect</button>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span id="toast" class="toast"></span>
+      <div class="footer-actions">
+        <button id="btn-close" type="button" class="btn-sm">Close</button>
+        <button id="btn-save" type="button" class="btn-sm btn-accent">Save &amp; Apply</button>
+      </div>
+    </footer>
+  </main>
+
+  <script src="settings.js"></script>
+</body>
+</html>

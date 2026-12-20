@@ -1,0 +1,39 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & packaging artifacts
+build/
+dist/
+*.egg-info/
+*.spec
+
+# Local config, secrets, keys & environment files
+config.json
+*.config.json
+*.key
+*.pem
+*.secret
+.env
+.env.*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
